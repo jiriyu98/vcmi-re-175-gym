@@ -1,0 +1,48 @@
+diff --git a/lib/modding/CModHandler.cpp b/lib/modding/CModHandler.cpp
+index 1d2d46df7..270fee102 100644
+--- a/lib/modding/CModHandler.cpp
++++ b/lib/modding/CModHandler.cpp
+@@ -46,6 +46,21 @@ const std::vector<std::string> & CModHandler::getActiveMods() const
+ 	return modManager->getActiveMods();
+ }
+ 
++std::vector<std::pair<TModID, uint32_t>> CModHandler::getActiveModChecksums() const
++{
++	std::vector<std::pair<TModID, uint32_t>> result;
++	const auto & activeMods = getActiveMods();
++	result.reserve(activeMods.size());
++	for(const auto & modName : activeMods)
++	{
++		auto checksum = modChecksums.find(modName);
++		if(checksum == modChecksums.end())
++			throw std::logic_error("Active mod has no loaded VCMI content checksum: " + modName);
++		result.emplace_back(modName, checksum->second);
++	}
++	return result;
++}
++
+ const ModDescription & CModHandler::getModInfo(const TModID & modId) const
+ {
+ 	return modManager->getModDescription(modId);
+diff --git a/lib/modding/CModHandler.h b/lib/modding/CModHandler.h
+index f5ada35ac..130b40818 100644
+--- a/lib/modding/CModHandler.h
++++ b/lib/modding/CModHandler.h
+@@ -9,6 +9,9 @@
+  */
+ #pragma once
+ 
++#include <utility>
++#include <vector>
++
+ VCMI_LIB_NAMESPACE_BEGIN
+ 
+ class CModHandler;
+@@ -53,6 +56,7 @@ public:
+ 	std::set<TModID> getModDependencies(const TModID & modId, bool & isModFound) const;
+ 	std::set<TModID> getModSoftDependencies(const TModID & modId) const;
+ 	std::set<TModID> getModEnabledSoftDependencies(const TModID & modId) const;
++	std::vector<std::pair<TModID, uint32_t>> getActiveModChecksums() const;
+ 
+ 	/// returns list of all (active) mods
+ 	std::vector<std::string> getAllMods() const;

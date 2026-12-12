@@ -1,0 +1,17 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2aee250ae..21e845daa 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -721,6 +721,12 @@ if(ENABLE_LUA)
+ 	add_subdirectory(scripting/lua)
+ endif()
+ 
++if(ENABLE_SERVER)
++	if(VCMI_GYM_BUILD_SPIKE OR VCMI_GYM_BUILD_PYTHON)
++		add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../spike ${CMAKE_BINARY_DIR}/vcmi_gym_spike)
++	endif()
++endif()
++
+ if(ENABLE_LAUNCHER OR ENABLE_EDITOR)
+ 	add_subdirectory(vcmiqt)
+ endif()

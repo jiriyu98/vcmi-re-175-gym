@@ -1,0 +1,57 @@
+diff --git a/lib/battle/CBattleInfoCallback.cpp b/lib/battle/CBattleInfoCallback.cpp
+index de2a645ac..f46a3f889 100644
+--- a/lib/battle/CBattleInfoCallback.cpp
++++ b/lib/battle/CBattleInfoCallback.cpp
+@@ -2444,22 +2444,44 @@ si8 CBattleInfoCallback::battleMaxSpellLevel(BattleSide side) const
+ 
+ std::optional<BattleSide> CBattleInfoCallback::battleIsFinished() const
+ {
+-	auto units = battleGetUnitsIf([=](const battle::Unit * unit)
++	auto isRelevantUnit = [](const battle::Unit * unit)
+ 	{
+ 		return unit->alive() && !unit->isTurret() && !unit->hasBonusOfType(BonusType::SIEGE_WEAPON);
+-	});
++	};
+ 
++	battle::Units units;
+ 	BattleSideArray<bool> hasUnit = {false, false}; //index is BattleSide
+ 
+-	for(auto & unit : units)
++	// BattleInfo owns the units in iteration order. Once a living non-siege unit
++	// has been found for each side, the official check returns std::nullopt; stop
++	// there instead of filtering and materializing every remaining unit.
++	if(const auto * battleInfo = dynamic_cast<const BattleInfo *>(this))
+ 	{
+-		//todo: move SIEGE_WEAPON check to Unit state
+-		hasUnit.at(unit->unitSide()) = true;
++		for(const auto & stack : battleInfo->stacks)
++		{
++			const battle::Unit * unit = stack.get();
++			if(!isRelevantUnit(unit))
++				continue;
+ 
+-		if(hasUnit[BattleSide::ATTACKER] && hasUnit[BattleSide::DEFENDER])
+-			return std::nullopt;
++			hasUnit.at(unit->unitSide()) = true;
++			if(hasUnit[BattleSide::ATTACKER] && hasUnit[BattleSide::DEFENDER])
++				return std::nullopt;
++		}
++		// A terminal result is rare. Only then build the unit list needed by
++		// the original clone/summon/commander checks below.
++		units = battleGetUnitsIf(isRelevantUnit);
+ 	}
+-	
++	else
++	{
++		units = battleGetUnitsIf(isRelevantUnit);
++		for(auto & unit : units)
++		{
++			hasUnit.at(unit->unitSide()) = true;
++			if(hasUnit[BattleSide::ATTACKER] && hasUnit[BattleSide::DEFENDER])
++				return std::nullopt;
++		}
++	}
++
+ 	hasUnit = {false, false};
+ 
+ 	for(auto & unit : units)

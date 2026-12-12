@@ -1,0 +1,12 @@
+diff --git a/lib/battle/CBattleInfoCallback.cpp b/lib/battle/CBattleInfoCallback.cpp
+--- a/lib/battle/CBattleInfoCallback.cpp
++++ b/lib/battle/CBattleInfoCallback.cpp
+@@ -1444,7 +1444,7 @@
+ 		hexq.pop();
+ 
+ 		//walking stack can't step past the obstacles
+-		if(isInObstacle(curHex, obstacles, checkParams))
++		if(!obstacles.empty() && isInObstacle(curHex, obstacles, checkParams))
+ 			continue;
+ 
+ 		const int costToNeighbour = ret.distances.at(curHex.toInt()) + 1;

@@ -1,0 +1,151 @@
+# Profile BattleInfo root bonus-node destruction during snapshot replacement.
+diff --git a/lib/bonuses/CBonusSystemNode.cpp b/lib/bonuses/CBonusSystemNode.cpp
+--- a/lib/bonuses/CBonusSystemNode.cpp
++++ b/lib/bonuses/CBonusSystemNode.cpp
+@@ -15,10 +15,46 @@
+ #include "Updaters.h"
+ #include "Propagators.h"
+ 
++#include <chrono>
++
+ VCMI_LIB_NAMESPACE_BEGIN
+ 
+ constexpr bool cachingEnabled = true;
+ static std::atomic<int32_t> globalCounter = 1;
++
++namespace
++{
++thread_local bool profileBattleSnapshotBonusNode = false;
++thread_local uint64_t battleSnapshotRootNodeDestructionNanoseconds = 0;
++thread_local uint64_t battleSnapshotRootNodeParentDetachNanoseconds = 0;
++thread_local uint64_t battleSnapshotRootNodeChildDetachNanoseconds = 0;
++thread_local uint64_t battleSnapshotRootBonusPropagationRemovalNanoseconds = 0;
++}
++
++void setBattleSnapshotBonusNodeProfiling(bool enabled)
++{
++	profileBattleSnapshotBonusNode = enabled;
++}
++
++uint64_t getBattleSnapshotRootNodeDestructionNanoseconds()
++{
++	return battleSnapshotRootNodeDestructionNanoseconds;
++}
++
++uint64_t getBattleSnapshotRootNodeParentDetachNanoseconds()
++{
++	return battleSnapshotRootNodeParentDetachNanoseconds;
++}
++
++uint64_t getBattleSnapshotRootNodeChildDetachNanoseconds()
++{
++	return battleSnapshotRootNodeChildDetachNanoseconds;
++}
++
++uint64_t getBattleSnapshotRootBonusPropagationRemovalNanoseconds()
++{
++	return battleSnapshotRootBonusPropagationRemovalNanoseconds;
++}
+ 
+ std::shared_ptr<Bonus> CBonusSystemNode::getLocalBonus(const CSelector & selector)
+ {
+@@ -174,12 +210,27 @@
+ 
+ CBonusSystemNode::~CBonusSystemNode()
+ {
++	const bool profileBattleRoot = profileBattleSnapshotBonusNode && nodeType == BonusNodeType::BATTLE_WIDE;
++	const auto profileMark = profileBattleRoot ? std::chrono::steady_clock::now()
++		: std::chrono::steady_clock::time_point{};
+ 	detachFromAll();
++	const auto childDetachMark = profileBattleRoot ? std::chrono::steady_clock::now()
++		: std::chrono::steady_clock::time_point{};
+ 
+ 	if(!children.empty())
+ 	{
+ 		while(!children.empty())
+ 			children.front()->detachFrom(*this);
++	}
++	if(profileBattleRoot)
++	{
++		const auto profileEnd = std::chrono::steady_clock::now();
++		battleSnapshotRootNodeParentDetachNanoseconds += static_cast<uint64_t>(
++			std::chrono::duration_cast<std::chrono::nanoseconds>(childDetachMark - profileMark).count());
++		battleSnapshotRootNodeChildDetachNanoseconds += static_cast<uint64_t>(
++			std::chrono::duration_cast<std::chrono::nanoseconds>(profileEnd - childDetachMark).count());
++		battleSnapshotRootNodeDestructionNanoseconds += static_cast<uint64_t>(
++			std::chrono::duration_cast<std::chrono::nanoseconds>(profileEnd - profileMark).count());
+ 	}
+ }
+ 
+@@ -493,6 +544,9 @@
+ 
+ void CBonusSystemNode::removedRedDescendant(CBonusSystemNode & descendant) const
+ {
++	const bool profileBattleRoot = profileBattleSnapshotBonusNode && descendant.nodeType == BonusNodeType::BATTLE_WIDE;
++	const auto profileMark = profileBattleRoot ? std::chrono::steady_clock::now()
++		: std::chrono::steady_clock::time_point{};
+ 	for(const auto & b : exportedBonuses)
+ 		if(b->propagator)
+ 			descendant.unpropagateBonus(b);
+@@ -506,6 +560,9 @@
+ 			if(b->propagator)
+ 				descendant.unpropagateBonus(b);
+ 	}
++	if(profileBattleRoot)
++		battleSnapshotRootBonusPropagationRemovalNanoseconds += static_cast<uint64_t>(
++			std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - profileMark).count());
+ }
+ 
+ void CBonusSystemNode::getRedAncestors(TCNodes &out) const
+diff --git a/lib/bonuses/CBonusSystemNode.h b/lib/bonuses/CBonusSystemNode.h
+--- a/lib/bonuses/CBonusSystemNode.h
++++ b/lib/bonuses/CBonusSystemNode.h
+@@ -22,6 +22,12 @@
+ using TCNodes = std::set<const CBonusSystemNode *>;
+ using TNodesVector = std::vector<CBonusSystemNode *>;
+ using TCNodesVector = std::vector<const CBonusSystemNode *>;
++
++DLL_LINKAGE void setBattleSnapshotBonusNodeProfiling(bool enabled);
++DLL_LINKAGE uint64_t getBattleSnapshotRootNodeDestructionNanoseconds();
++DLL_LINKAGE uint64_t getBattleSnapshotRootNodeParentDetachNanoseconds();
++DLL_LINKAGE uint64_t getBattleSnapshotRootNodeChildDetachNanoseconds();
++DLL_LINKAGE uint64_t getBattleSnapshotRootBonusPropagationRemovalNanoseconds();
+ 
+ class DLL_LINKAGE CBonusSystemNode : public virtual IBonusBearer, public virtual Serializeable, public boost::noncopyable
+ {
+diff --git a/lib/battle/BattleInfo.cpp b/lib/battle/BattleInfo.cpp
+--- a/lib/battle/BattleInfo.cpp
++++ b/lib/battle/BattleInfo.cpp
+@@ -46,11 +46,17 @@
+ void setBattleSnapshotRuntimeProfiling(bool enabled)
+ {
+ 	profileBattleSnapshotRuntime = enabled;
++	setBattleSnapshotBonusNodeProfiling(enabled);
+ }
+ 
+ BattleSnapshotRuntimeProfile getBattleSnapshotRuntimeProfile()
+ {
+-	return battleSnapshotRuntimeProfile;
++	auto profile = battleSnapshotRuntimeProfile;
++	profile.battleRootNodeDestructionNanoseconds = getBattleSnapshotRootNodeDestructionNanoseconds();
++	profile.battleRootNodeParentDetachNanoseconds = getBattleSnapshotRootNodeParentDetachNanoseconds();
++	profile.battleRootNodeChildDetachNanoseconds = getBattleSnapshotRootNodeChildDetachNanoseconds();
++	profile.battleRootBonusPropagationRemovalNanoseconds = getBattleSnapshotRootBonusPropagationRemovalNanoseconds();
++	return profile;
+ }
+ 
+ const SideInBattle & BattleInfo::getSide(BattleSide side) const
+diff --git a/lib/battle/BattleInfo.h b/lib/battle/BattleInfo.h
+--- a/lib/battle/BattleInfo.h
++++ b/lib/battle/BattleInfo.h
+@@ -33,6 +33,10 @@
+ {
+ 	uint64_t calls = 0;
+ 	uint64_t stackDestructionNanoseconds = 0;
++	uint64_t battleRootNodeDestructionNanoseconds = 0;
++	uint64_t battleRootNodeParentDetachNanoseconds = 0;
++	uint64_t battleRootNodeChildDetachNanoseconds = 0;
++	uint64_t battleRootBonusPropagationRemovalNanoseconds = 0;
+ 	uint64_t armyLinksNanoseconds = 0;
+ 	uint64_t stackLinksNanoseconds = 0;
+ 	uint64_t battleBonusExportNanoseconds = 0;

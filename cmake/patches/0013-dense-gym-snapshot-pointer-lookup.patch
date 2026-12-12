@@ -1,0 +1,195 @@
+diff --git a/lib/serializer/BinaryDeserializer.h b/lib/serializer/BinaryDeserializer.h
+index d8ea4fde4..6b3e5098e 100644
+--- a/lib/serializer/BinaryDeserializer.h
++++ b/lib/serializer/BinaryDeserializer.h
+@@ -14,6 +14,8 @@
+ #include "SerializerReflection.h"
+ #include "../bonuses/BonusEnum.h"
+ 
++#include <algorithm>
++
+ VCMI_LIB_NAMESPACE_BEGIN
+ 
+ /// Main class for deserialization of classes from binary form
+@@ -44,8 +46,23 @@ public:
+ 	void clear()
+ 	{
+ 		loadedPointers.clear();
++		loadedPointersDense.clear();
+ 		loadedSharedPointers.clear();
++		loadedSharedPointersDense.clear();
+ 		loadedUniquePointers.clear();
++		loadedUniquePointerIDsDense.clear();
++	}
++
++	/// Use dense pointer IDs for compact Gym snapshots, whose serializer assigns
++	/// pointer IDs sequentially. The payload size bounds malformed IDs.
++	void enableDensePointerLookup(size_t maximumPointerCount)
++	{
++		densePointerLookup = true;
++		densePointerLimit = maximumPointerCount;
++		const size_t initialCapacity = std::min<size_t>(maximumPointerCount, 64);
++		loadedPointersDense.reserve(initialCapacity);
++		loadedSharedPointersDense.reserve(initialCapacity);
++		loadedUniquePointerIDsDense.reserve(initialCapacity);
+ 	}
+ 
+ 	bool hasFeature(Version v) const
+@@ -60,6 +77,11 @@ private:
+ 	std::map<uint32_t, Serializeable *> loadedPointers;
+ 	std::set<Serializeable *> loadedUniquePointers;
+ 	std::map<const Serializeable *, std::shared_ptr<Serializeable>> loadedSharedPointers;
++	bool densePointerLookup = false;
++	size_t densePointerLimit = 0;
++	std::vector<Serializeable *> loadedPointersDense;
++	std::vector<std::shared_ptr<Serializeable>> loadedSharedPointersDense;
++	std::vector<uint8_t> loadedUniquePointerIDsDense;
+ 	IBinaryReader * reader;
+ 
+ 	uint32_t readAndCheckLength()
+@@ -209,13 +231,15 @@ private:
+ 	}
+ 
+ 	template<typename T>
+-	void loadRawPointer(T & data)
++	void loadRawPointer(T & data, uint32_t * loadedPointerID = nullptr)
+ 	{
+ 		bool isNull;
+ 		load(isNull);
+ 		if(isNull)
+ 		{
+ 			data = nullptr;
++			if(loadedPointerID)
++				*loadedPointerID = 0xffffffff;
+ 			return;
+ 		}
+ 
+@@ -223,14 +247,34 @@ private:
+ 		if(trackSerializedPointers)
+ 		{
+ 			load(pid); //get the id
+-			auto i = loadedPointers.find(pid); //lookup
++			if(loadedPointerID)
++				*loadedPointerID = pid;
++			Serializeable * loadedPointer = nullptr;
++			if(densePointerLookup)
++			{
++				if(pid >= densePointerLimit)
++					throw std::runtime_error("Serialized pointer ID is outside the snapshot payload bound");
++				if(pid < loadedPointersDense.size())
++					loadedPointer = loadedPointersDense[pid];
++				else if(pid != loadedPointersDense.size())
++					throw std::runtime_error("Serialized pointer IDs are not dense");
++			}
++			else
++			{
++				auto i = loadedPointers.find(pid); //lookup
++				if(i != loadedPointers.end())
++					loadedPointer = i->second;
++			}
+ 
+-			if(i != loadedPointers.end())
++			if(loadedPointer)
+ 			{
+ 				// We already got this pointer
+ 				// Cast it in case we are loading it to a non-first base pointer
+-				data = dynamic_cast<T>(i->second);
+-				if (vstd::contains(loadedUniquePointers, data))
++				data = dynamic_cast<T>(loadedPointer);
++				auto * serializableData = const_cast<Serializeable*>(dynamic_cast<const Serializeable*>(data));
++				if(densePointerLookup
++					? loadedUniquePointerIDsDense[pid] != 0
++					: vstd::contains(loadedUniquePointers, serializableData))
+ 					throw std::runtime_error("Attempt to deserialize duplicated unique_ptr!");
+ 
+ 				return;
+@@ -271,7 +315,19 @@ private:
+ 	void ptrAllocated(T * ptr, uint32_t pid)
+ 	{
+ 		if(trackSerializedPointers && pid != 0xffffffff)
+-			loadedPointers[pid] = const_cast<Serializeable*>(dynamic_cast<const Serializeable*>(ptr)); //add loaded pointer to our lookup map; cast is to avoid errors with const T* pt
++		{
++			auto * serializablePointer = const_cast<Serializeable*>(dynamic_cast<const Serializeable*>(ptr)); //cast is to avoid errors with const T* pt
++			if(densePointerLookup)
++			{
++				if(pid != loadedPointersDense.size() || pid >= densePointerLimit)
++					throw std::runtime_error("Serialized pointer ID is not the next dense snapshot ID");
++				loadedPointersDense.push_back(serializablePointer);
++				loadedSharedPointersDense.emplace_back();
++				loadedUniquePointerIDsDense.push_back(0);
++			}
++			else
++				loadedPointers[pid] = serializablePointer;
++		}
+ 	}
+ 
+ 	template<typename T>
+@@ -279,24 +335,40 @@ private:
+ 	{
+ 		typedef typename std::remove_const_t<T> NonConstT;
+ 		NonConstT * internalPtr;
+-		loadRawPointer(internalPtr);
++		uint32_t pointerID = 0xffffffff;
++		loadRawPointer(internalPtr, &pointerID);
+ 
+ 		const auto * internalPtrDerived = static_cast<Serializeable *>(internalPtr);
+ 
+ 		if(internalPtr)
+ 		{
+-			auto itr = loadedSharedPointers.find(internalPtrDerived);
+-			if(itr != loadedSharedPointers.end())
++			std::shared_ptr<Serializeable> * loadedSharedPointer = nullptr;
++			if(densePointerLookup)
++			{
++				if(pointerID >= loadedSharedPointersDense.size())
++					throw std::runtime_error("Shared pointer has no dense snapshot pointer ID");
++				loadedSharedPointer = &loadedSharedPointersDense[pointerID];
++			}
++			else
++			{
++				auto itr = loadedSharedPointers.find(internalPtrDerived);
++				if(itr != loadedSharedPointers.end())
++					loadedSharedPointer = &itr->second;
++			}
++			if(loadedSharedPointer && *loadedSharedPointer)
+ 			{
+ 				// This pointers is already loaded. The "data" needs to be pointed to it,
+ 				// so their shared state is actually shared.
+-				data = std::dynamic_pointer_cast<T>(itr->second);
++				data = std::dynamic_pointer_cast<T>(*loadedSharedPointer);
+ 			}
+ 			else
+ 			{
+ 				auto hlp = std::shared_ptr<NonConstT>(internalPtr);
+ 				data = hlp;
+-				loadedSharedPointers[internalPtrDerived] = std::static_pointer_cast<Serializeable>(hlp);
++				if(densePointerLookup)
++					loadedSharedPointersDense[pointerID] = std::static_pointer_cast<Serializeable>(hlp);
++				else
++					loadedSharedPointers[internalPtrDerived] = std::static_pointer_cast<Serializeable>(hlp);
+ 			}
+ 		}
+ 		else
+@@ -322,10 +394,20 @@ private:
+ 	void load(std::unique_ptr<T> & data)
+ 	{
+ 		T * internalPtr;
+-		loadRawPointer(internalPtr);
++		uint32_t pointerID = 0xffffffff;
++		loadRawPointer(internalPtr, &pointerID);
+ 		data.reset(internalPtr);
+ 		if (internalPtr != nullptr)
+-			loadedUniquePointers.insert(internalPtr);
++		{
++			if(densePointerLookup)
++			{
++				if(pointerID >= loadedUniquePointerIDsDense.size() || loadedUniquePointerIDsDense[pointerID] != 0)
++					throw std::runtime_error("Attempt to deserialize duplicated unique_ptr!");
++				loadedUniquePointerIDsDense[pointerID] = 1;
++			}
++			else
++				loadedUniquePointers.insert(internalPtr);
++		}
+ 	}
+ 
+ 	template<typename T, size_t N>

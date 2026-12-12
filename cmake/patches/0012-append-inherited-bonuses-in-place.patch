@@ -1,0 +1,29 @@
+diff --git a/lib/bonuses/CBonusSystemNode.cpp b/lib/bonuses/CBonusSystemNode.cpp
+index 429b5ca2c..9e468ded0 100644
+--- a/lib/bonuses/CBonusSystemNode.cpp
++++ b/lib/bonuses/CBonusSystemNode.cpp
+@@ -54,17 +54,18 @@ void CBonusSystemNode::getDirectParents(TCNodes & out) const /*retrieves list of
+ 
+ void CBonusSystemNode::getAllBonusesRec(BonusList &out) const
+ {
+-	BonusList beforeUpdate;
++	const auto firstInheritedOrLocalBonus = out.size();
+ 
+ 	for(const auto * parent : parentsToInherit)
+-		parent->getAllBonusesRec(beforeUpdate);
++		parent->getAllBonusesRec(out);
+ 
+-	bonuses.getAllBonuses(beforeUpdate);
++	bonuses.getAllBonuses(out);
+ 
+-	for(const auto & b : beforeUpdate)
++	for(auto i = firstInheritedOrLocalBonus; i < out.size(); ++i)
+ 	{
+-		auto updated = b->updater ? getUpdatedBonus(b, b->updater) : b;
+-		out.push_back(updated);
++		const auto & b = out[i];
++		if(b->updater)
++			out[i] = getUpdatedBonus(b, b->updater);
+ 	}
+ }
+ 

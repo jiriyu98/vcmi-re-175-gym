@@ -1,0 +1,6 @@
+/build/
+/build-tsan/
+/build-tsan-linux/
+/tsan-*
+.DS_Store
+.vscode/

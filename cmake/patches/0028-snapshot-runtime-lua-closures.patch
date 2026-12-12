@@ -1,0 +1,461 @@
+diff --git a/scripting/lua/LuaScriptingContext.cpp b/scripting/lua/LuaScriptingContext.cpp
+index 89efc4a..979ef77 100644
+--- a/scripting/lua/LuaScriptingContext.cpp
++++ b/scripting/lua/LuaScriptingContext.cpp
+@@ -24,6 +24,16 @@
+ #include <limits>
+ #include <cstdint>
+ 
++#if defined(__has_include)
++#if __has_include(<luajit.h>)
++#include <luajit.h>
++#endif
++#endif
++
++#if LUA_VERSION_NUM >= 502 || defined(LUAJIT_VERSION)
++#define VCMI_GYM_LUA_HAS_UPVALUE_JOIN
++#endif
++
+ #include "api/Registry.h"
+ 
+ #include "../../lib/callback/IGameInfoCallback.h"
+@@ -368,6 +378,69 @@ struct LuaSnapshotGraphBuilder
+ 	std::vector<JsonNode> tables;
+ };
+ 
++static int appendLuaSnapshotBytecode(lua_State *, const void * data, size_t size, void * userData)
++{
++	auto & output = *static_cast<std::string *>(userData);
++	try
++	{
++		output.append(static_cast<const char *>(data), size);
++		return 0;
++	}
++	catch(...)
++	{
++		return 1;
++	}
++}
++
++static std::string dumpLuaSnapshotFunction(lua_State * state, int index)
++{
++	index = snapshotAbsoluteIndex(state, index);
++	if(lua_type(state, index) != LUA_TFUNCTION || lua_iscfunction(state, index))
++		return {};
++	std::string bytecode;
++	lua_pushvalue(state, index);
++	const int result = lua_dump(state, appendLuaSnapshotBytecode, &bytecode);
++	lua_pop(state, 1);
++	if(result != 0 || bytecode.empty())
++		return {};
++	static constexpr char digits[] = "0123456789abcdef";
++	std::string encoded;
++	encoded.reserve(bytecode.size() * 2);
++	for(const unsigned char byte : bytecode)
++	{
++		encoded.push_back(digits[byte >> 4]);
++		encoded.push_back(digits[byte & 0x0f]);
++	}
++	return encoded;
++}
++
++static bool decodeLuaSnapshotBytecode(const std::string & encoded, std::string & bytecode)
++{
++	if(encoded.empty() || encoded.size() % 2 != 0)
++		return false;
++	const auto nibble = [](unsigned char value) -> int
++	{
++		if(value >= '0' && value <= '9')
++			return value - '0';
++		if(value >= 'a' && value <= 'f')
++			return value - 'a' + 10;
++		if(value >= 'A' && value <= 'F')
++			return value - 'A' + 10;
++		return -1;
++	};
++	bytecode.clear();
++	bytecode.reserve(encoded.size() / 2);
++	for(size_t index = 0; index < encoded.size(); index += 2)
++	{
++		const int high = nibble(static_cast<unsigned char>(encoded[index]));
++		const int low = nibble(static_cast<unsigned char>(encoded[index + 1]));
++		if(high < 0 || low < 0)
++			return false;
++		bytecode.push_back(static_cast<char>((high << 4) | low));
++	}
++	return true;
++}
++
+ struct LuaSnapshotKey
+ {
+ 	int type = LUA_TNIL;
+@@ -1256,10 +1329,14 @@ JsonNode LuaContext::saveSnapshotGlobals(JsonNode & removedGlobals, JsonNode & t
+ 		std::string globalName;
+ 		JsonNode path;
+ 		std::vector<SnapshotUpvalueFingerprint> baselineUpvalues;
++		std::string bytecode;
++		bool dynamicallyCreated = false;
+ 	};
+ 	std::map<std::string, TableRoot> tableRoots;
+ 	std::map<std::string, TableRoot> moduleRoots;
+ 	std::map<std::string, FunctionRoot> functionRoots;
++	std::map<const void *, JsonNode> functionAnchors;
++	std::set<const void *> supportedFunctions;
+ 	const auto releaseRoots = [this, &tableRoots, &moduleRoots, &functionRoots]()
+ 	{
+ 		for(const auto & root : tableRoots)
+@@ -1276,6 +1353,76 @@ JsonNode LuaContext::saveSnapshotGlobals(JsonNode & removedGlobals, JsonNode & t
+ 	lua_pushvalue(L, LUA_GLOBALSINDEX);
+ 	const void * globalEnvironment = lua_topointer(L, -1);
+ 	lua_pop(L, 1);
++	const auto registerDynamicFunction = [&](int functionIndex, const std::string & globalName,
++		const std::vector<JsonNode> & functionPath)
++	{
++		functionIndex = snapshotAbsoluteIndex(L, functionIndex);
++		if(lua_type(L, functionIndex) != LUA_TFUNCTION || lua_iscfunction(L, functionIndex))
++			return false;
++#if !defined(VCMI_GYM_LUA_HAS_UPVALUE_JOIN)
++		// Lua 5.1 without LuaJIT cannot reconnect shared lexical upvalue cells.
++		return false;
++#else
++		lua_getfenv(L, functionIndex);
++		const bool usesGlobalEnvironment = lua_type(L, -1) == LUA_TTABLE
++			&& lua_topointer(L, -1) == globalEnvironment;
++		lua_pop(L, 1);
++		if(!usesGlobalEnvironment)
++			return false;
++		const void * identity = lua_topointer(L, functionIndex);
++		if(functionAnchors.count(identity) != 0)
++			return true;
++		const std::string bytecode = dumpLuaSnapshotFunction(L, functionIndex);
++		if(bytecode.empty())
++			return false;
++		JsonNode path;
++		path.Vector();
++		for(const auto & key : functionPath)
++			path.Vector().emplace_back(key);
++		FunctionRoot root;
++		root.globalName = globalName;
++		root.path = path;
++		root.bytecode = bytecode;
++		root.dynamicallyCreated = true;
++		lua_pushvalue(L, functionIndex);
++		root.registryReference = luaL_ref(L, LUA_REGISTRYINDEX);
++		const int savedTop = lua_gettop(L);
++		for(int upvalueIndex = 1;; ++upvalueIndex)
++		{
++			const char * upvalueName = lua_getupvalue(L, functionIndex, upvalueIndex);
++			if(!upvalueName)
++				break;
++			LuaSnapshotFingerprint fingerprint(L);
++			fingerprint.appendValue(-1);
++			if(!fingerprint.supported)
++			{
++				lua_pop(L, 1);
++				lua_settop(L, savedTop);
++				luaL_unref(L, LUA_REGISTRYINDEX, root.registryReference);
++				return false;
++			}
++			if(lua_type(L, -1) == LUA_TTABLE)
++			{
++				std::set<const void *> visited;
++				std::set<const void *> identities;
++				if(!inspectSnapshotTableGraph(L, -1, visited, identities, globalEnvironment, &supportedFunctions))
++				{
++					lua_pop(L, 1);
++					lua_settop(L, savedTop);
++					luaL_unref(L, LUA_REGISTRYINDEX, root.registryReference);
++					return false;
++				}
++				root.tableIdentities.insert(identities.begin(), identities.end());
++			}
++			lua_pop(L, 1);
++		}
++		const std::string anchorKey = snapshotFunctionAnchorKey(globalName, path);
++		functionRoots.emplace(anchorKey, std::move(root));
++		functionAnchors.emplace(identity, snapshotFunctionReference(globalName, path));
++		supportedFunctions.insert(identity);
++		return true;
++#endif
++	};
+ 	modules->push();
+ 	const int modulesIndex = lua_gettop(L);
+ 	lua_pushnil(L);
+@@ -1396,8 +1543,14 @@ JsonNode LuaContext::saveSnapshotGlobals(JsonNode & removedGlobals, JsonNode & t
+ 				auto initialFunction = initialGlobalFunctionIDs.find(name);
+ 				if(initialFunction == initialGlobalFunctionIDs.end() || initialFunction->second != lua_topointer(L, -1))
+ 				{
+-					hasChangedFunction = true;
+-					changedFunctionName = name;
++					std::vector<JsonNode> path;
++					if(registerDynamicFunction(-1, name, path))
++						globals[name] = functionAnchors.at(lua_topointer(L, -1));
++					else
++					{
++						hasChangedFunction = true;
++						changedFunctionName = name;
++					}
+ 				}
+ 				else if(!lua_iscfunction(L, -1))
+ 				{
+@@ -1511,8 +1664,6 @@ JsonNode LuaContext::saveSnapshotGlobals(JsonNode & removedGlobals, JsonNode & t
+ 		inspectSnapshotTableGraph(L, -1, visitedData, dataIdentities, globalEnvironment);
+ 	lua_pop(L, 1);
+ 
+-	std::map<const void *, JsonNode> functionAnchors;
+-	std::set<const void *> supportedFunctions;
+ 	JsonNode emptyPath;
+ 	emptyPath.Vector();
+ 	for(const auto & function : initialGlobalFunctionIDs)
+@@ -1535,7 +1686,8 @@ JsonNode LuaContext::saveSnapshotGlobals(JsonNode & removedGlobals, JsonNode & t
+ 		std::set<const void *> visitedTables;
+ 		visitSnapshotTableFunctions(L, -1, path, visitedTables,
+ 			[this, &root, &initialNested, &functionAnchors, &supportedFunctions, &functionRoots,
+-				&hasChangedFunction, &changedFunctionName, globalEnvironment](int functionIndex,
++					&hasChangedFunction, &changedFunctionName, &registerDynamicFunction,
++					globalEnvironment](int functionIndex,
+ 				const std::vector<JsonNode> & functionPath)
+ 			{
+ 				const void * identity = lua_topointer(L, functionIndex);
+@@ -1548,7 +1700,14 @@ JsonNode LuaContext::saveSnapshotGlobals(JsonNode & removedGlobals, JsonNode & t
+ 				const std::string pathKey = encodedPath.toCompactString();
+ 				auto baseline = initialNested->second.find(pathKey);
+ 				if(baseline == initialNested->second.end() || baseline->second.identity != identity)
++				{
++					if(!registerDynamicFunction(functionIndex, root.first, functionPath))
++					{
++						hasChangedFunction = true;
++						changedFunctionName = root.first + " (unserializable runtime closure)";
++					}
+ 					return;
++				}
+ 				functionAnchors.emplace(identity, snapshotFunctionReference(root.first, encodedPath));
+ 				supportedFunctions.insert(identity);
+ 				if(lua_iscfunction(L, functionIndex))
+@@ -1770,6 +1929,8 @@ JsonNode LuaContext::saveSnapshotGlobals(JsonNode & removedGlobals, JsonNode & t
+ 		globals[rootNames[i]] = std::move(encodedRoot);
+ 	}
+ 	functionUpvalues.Struct();
++	std::map<const void *, int64_t> upvalueCellIDs;
++	int64_t nextUpvalueCellID = 1;
+ 	for(const auto & function : functionRoots)
+ 	{
+ 		lua_rawgeti(L, LUA_REGISTRYINDEX, function.second.registryReference);
+@@ -1784,7 +1945,10 @@ JsonNode LuaContext::saveSnapshotGlobals(JsonNode & removedGlobals, JsonNode & t
+ 			LuaSnapshotFingerprint fingerprint(L);
+ 			fingerprint.appendValue(-1);
+ 			JsonNode encodedValue;
+-			if(fingerprint.output != function.second.baselineUpvalues[upvalueIndex - 1].output)
++			const bool changed = function.second.dynamicallyCreated
++				|| upvalueIndex > static_cast<int>(function.second.baselineUpvalues.size())
++				|| fingerprint.output != function.second.baselineUpvalues[upvalueIndex - 1].output;
++			if(changed)
+ 			{
+ 				if(lua_type(L, -1) == LUA_TNIL)
+ 					encodedValue = snapshotNilValue();
+@@ -1795,9 +1959,21 @@ JsonNode LuaContext::saveSnapshotGlobals(JsonNode & removedGlobals, JsonNode & t
+ 					throw std::runtime_error("Changed Lua closure upvalue cannot be serialized for a battle snapshot");
+ 				}
+ 			}
++			const void * cellIdentity = nullptr;
++#if defined(VCMI_GYM_LUA_HAS_UPVALUE_JOIN)
++			cellIdentity = lua_upvalueid(L, functionIndex, upvalueIndex);
++#else
++			cellIdentity = reinterpret_cast<const void *>(static_cast<uintptr_t>(nextUpvalueCellID));
++#endif
++			auto cell = upvalueCellIDs.find(cellIdentity);
++			if(cell == upvalueCellIDs.end())
++				cell = upvalueCellIDs.emplace(cellIdentity, nextUpvalueCellID++).first;
+ 			JsonNode encodedEntry;
+ 			encodedEntry.Vector().emplace_back(std::string(upvalueName));
+ 			encodedEntry.Vector().emplace_back(std::move(encodedValue));
++			JsonNode cellID;
++			cellID.Integer() = cell->second;
++			encodedEntry.Vector().emplace_back(std::move(cellID));
+ 			encodedUpvalues.Vector().emplace_back(std::move(encodedEntry));
+ 			lua_pop(L, 1);
+ 		}
+@@ -1806,6 +1982,8 @@ JsonNode LuaContext::saveSnapshotGlobals(JsonNode & removedGlobals, JsonNode & t
+ 		functionRecord["global"].String() = function.second.globalName;
+ 		functionRecord["path"] = function.second.path;
+ 		functionRecord["upvalues"] = std::move(encodedUpvalues);
++		if(function.second.dynamicallyCreated)
++			functionRecord["bytecode"].String() = function.second.bytecode;
+ 		functionUpvalues[function.first] = std::move(functionRecord);
+ 	}
+ 	releaseRoots();
+@@ -1920,6 +2098,7 @@ void LuaContext::restoreSnapshotGlobals(const JsonNode & globals, const JsonNode
+ 					throw std::runtime_error("Malformed Lua module graph root in battle snapshot");
+ 			}
+ 		if(functionUpvalues.isStruct())
++		{
+ 			for(const auto & function : functionUpvalues.Struct())
+ 			{
+ 				if(!function.second.isStruct() || !function.second["global"].isString()
+@@ -1933,7 +2112,24 @@ void LuaContext::restoreSnapshotGlobals(const JsonNode & globals, const JsonNode
+ 						throw std::runtime_error("Malformed Lua function anchor path in battle snapshot");
+ 				if(function.first != snapshotFunctionAnchorKey(globalName, path))
+ 					throw std::runtime_error("Malformed Lua function anchor key in battle snapshot");
+-				if(!pushSnapshotFunctionAtPath(L, globalName, path) || lua_iscfunction(L, -1))
++				const bool hasBytecode = function.second.Struct().count("bytecode") != 0;
++				if(hasBytecode)
++				{
++					if(!function.second["bytecode"].isString())
++						throw std::runtime_error("Malformed Lua runtime closure bytecode in battle snapshot");
++					std::string bytecode;
++					if(!decodeLuaSnapshotBytecode(function.second["bytecode"].String(), bytecode))
++						throw std::runtime_error("Malformed Lua runtime closure bytecode in battle snapshot");
++					if(luaL_loadbuffer(L, bytecode.data(), bytecode.size(), "@battle-gym-snapshot") != 0)
++					{
++						const std::string error = lua_isstring(L, -1) ? lua_tostring(L, -1) : "invalid bytecode";
++						lua_pop(L, 1);
++						throw std::runtime_error("Could not load Lua runtime closure from battle snapshot: " + error);
++					}
++					lua_pushvalue(L, LUA_GLOBALSINDEX);
++					lua_setfenv(L, -2);
++				}
++				else if(!pushSnapshotFunctionAtPath(L, globalName, path) || lua_iscfunction(L, -1))
+ 				{
+ 					throw std::runtime_error("Lua snapshot function is missing while restoring closure state");
+ 				}
+@@ -1941,7 +2137,8 @@ void LuaContext::restoreSnapshotGlobals(const JsonNode & globals, const JsonNode
+ 				size_t index = 0;
+ 				for(const auto & upvalue : function.second["upvalues"].Vector())
+ 				{
+-					if(!upvalue.isVector() || upvalue.Vector().size() != 2 || !upvalue[0].isString())
++					if(!upvalue.isVector() || (upvalue.Vector().size() != 2 && upvalue.Vector().size() != 3)
++						|| !upvalue[0].isString())
+ 					{
+ 						lua_pop(L, 1);
+ 						throw std::runtime_error("Malformed Lua closure upvalue entry in battle snapshot");
+@@ -1961,6 +2158,12 @@ void LuaContext::restoreSnapshotGlobals(const JsonNode & globals, const JsonNode
+ 						lua_pop(L, 1);
+ 						throw std::runtime_error("Malformed Lua closure upvalue value in battle snapshot");
+ 					}
++					if(upvalue.Vector().size() == 3 && (!upvalue[2].isNumber()
++						|| upvalue[2].getType() != JsonNode::JsonType::DATA_INTEGER || upvalue[2].Integer() <= 0))
++					{
++						lua_pop(L, 1);
++						throw std::runtime_error("Malformed Lua closure upvalue cell in battle snapshot");
++					}
+ 					++index;
+ 				}
+ 				const char * extraName = lua_getupvalue(L, functionIndex, static_cast<int>(index + 1));
+@@ -1971,6 +2174,7 @@ void LuaContext::restoreSnapshotGlobals(const JsonNode & globals, const JsonNode
+ 				}
+ 				lua_pop(L, 1);
+ 			}
++		}
+ 		for(const auto & table : tableRecords)
+ 		{
+ 			if(!table.isStruct() || !table["entries"].isVector())
+@@ -2011,7 +2215,9 @@ void LuaContext::restoreSnapshotGlobals(const JsonNode & globals, const JsonNode
+ 			for(const auto & entry : table["entries"].Vector())
+ 				collectFunctionReference(entry[1]);
+ 		}
++		std::map<int64_t, std::pair<int, int>> upvalueCells;
+ 		if(functionUpvalues.isStruct())
++		{
+ 			for(const auto & function : functionUpvalues.Struct())
+ 			{
+ 				const JsonNode & functionRecord = function.second;
+@@ -2021,11 +2227,45 @@ void LuaContext::restoreSnapshotGlobals(const JsonNode & globals, const JsonNode
+ 				for(const auto & upvalue : functionRecord["upvalues"].Vector())
+ 					collectFunctionReference(upvalue[1]);
+ 			}
++		}
+ 		std::map<std::string, int> functionReferences;
+ 		std::vector<int> functionReferenceRegistryRefs;
++		const int functionRestoreStackBase = lua_gettop(L);
+ 		for(const auto & descriptor : functionDescriptors)
+ 		{
+-			if(!pushSnapshotFunctionAtPath(L, descriptor.second.first, descriptor.second.second))
++			const JsonNode * savedFunction = nullptr;
++			if(functionUpvalues.isStruct())
++			{
++				auto found = functionUpvalues.Struct().find(descriptor.first);
++				if(found != functionUpvalues.Struct().end())
++					savedFunction = &found->second;
++			}
++			const bool hasBytecode = savedFunction && savedFunction->isStruct()
++				&& savedFunction->Struct().count("bytecode") != 0;
++			bool functionLoaded = false;
++			if(hasBytecode)
++			{
++				std::string bytecode;
++				if(!(*savedFunction)["bytecode"].isString()
++					|| !decodeLuaSnapshotBytecode((*savedFunction)["bytecode"].String(), bytecode))
++				{
++					for(int reference : functionReferenceRegistryRefs)
++						luaL_unref(L, LUA_REGISTRYINDEX, reference);
++					throw std::runtime_error("Malformed Lua runtime closure bytecode in battle snapshot");
++				}
++				if(luaL_loadbuffer(L, bytecode.data(), bytecode.size(), "@battle-gym-snapshot") != 0)
++				{
++					const std::string error = lua_isstring(L, -1) ? lua_tostring(L, -1) : "invalid bytecode";
++					lua_settop(L, functionRestoreStackBase);
++					for(int reference : functionReferenceRegistryRefs)
++						luaL_unref(L, LUA_REGISTRYINDEX, reference);
++					throw std::runtime_error("Could not recreate Lua runtime closure from battle snapshot: " + error);
++				}
++				lua_pushvalue(L, LUA_GLOBALSINDEX);
++				lua_setfenv(L, -2);
++				functionLoaded = true;
++			}
++			if(!functionLoaded && !pushSnapshotFunctionAtPath(L, descriptor.second.first, descriptor.second.second))
+ 			{
+ 				for(int reference : functionReferenceRegistryRefs)
+ 					luaL_unref(L, LUA_REGISTRYINDEX, reference);
+@@ -2080,6 +2320,7 @@ void LuaContext::restoreSnapshotGlobals(const JsonNode & globals, const JsonNode
+ 				lua_pop(L, 1);
+ 			}
+ 		if(functionUpvalues.isStruct())
++		{
+ 			for(const auto & function : functionUpvalues.Struct())
+ 			{
+ 				lua_rawgeti(L, LUA_REGISTRYINDEX, functionReferences.at(function.first));
+@@ -2089,16 +2330,37 @@ void LuaContext::restoreSnapshotGlobals(const JsonNode & globals, const JsonNode
+ 					const auto & upvalue = function.second["upvalues"][index];
+ 					lua_getupvalue(L, functionIndex, static_cast<int>(index + 1));
+ 					lua_pop(L, 1);
+-					if(upvalue[1].isNull())
+-						continue;
+-					if(isSnapshotNilValue(upvalue[1]))
+-						lua_pushnil(L);
+-					else
+-						pushSnapshotGraphValue(L, upvalue[1], references, functionReferences);
+-					lua_setupvalue(L, functionIndex, static_cast<int>(index + 1));
++					if(!upvalue[1].isNull())
++					{
++						if(isSnapshotNilValue(upvalue[1]))
++							lua_pushnil(L);
++						else
++							pushSnapshotGraphValue(L, upvalue[1], references, functionReferences);
++						lua_setupvalue(L, functionIndex, static_cast<int>(index + 1));
++					}
++					if(upvalue.Vector().size() == 3)
++					{
++						const int64_t cellID = upvalue[2].Integer();
++						auto cell = upvalueCells.find(cellID);
++						if(cell == upvalueCells.end())
++							upvalueCells.emplace(cellID, std::make_pair(functionReferences.at(function.first),
++								static_cast<int>(index + 1)));
++						else
++						{
++#if defined(VCMI_GYM_LUA_HAS_UPVALUE_JOIN)
++							lua_rawgeti(L, LUA_REGISTRYINDEX, cell->second.first);
++							lua_upvaluejoin(L, functionIndex, static_cast<int>(index + 1), -1, cell->second.second);
++							lua_pop(L, 1);
++#else
++							lua_pop(L, 1);
++							throw std::runtime_error("This Lua runtime cannot restore shared closure upvalues");
++#endif
++						}
++					}
+ 				}
+ 				lua_pop(L, 1);
+ 			}
++		}
+ 		for(int reference : references)
+ 			luaL_unref(L, LUA_REGISTRYINDEX, reference);
+ 		for(int reference : functionReferenceRegistryRefs)

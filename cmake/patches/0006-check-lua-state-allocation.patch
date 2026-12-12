@@ -1,0 +1,13 @@
+diff --git a/scripting/lua/LuaScriptingContext.cpp b/scripting/lua/LuaScriptingContext.cpp
+--- a/scripting/lua/LuaScriptingContext.cpp
++++ b/scripting/lua/LuaScriptingContext.cpp
+@@ -718,6 +718,9 @@
+ 	script(source),
+ 	env(env_)
+ {
++	if(L == nullptr)
++		throw std::runtime_error("LuaContext: failed to allocate a Lua VM");
++
+ 	lua_pushlightuserdata(L, &SNAPSHOT_DIRTY_REGISTRY_KEY);
+ 	lua_pushlightuserdata(L, &snapshotStateDirty);
+ 	lua_rawset(L, LUA_REGISTRYINDEX);

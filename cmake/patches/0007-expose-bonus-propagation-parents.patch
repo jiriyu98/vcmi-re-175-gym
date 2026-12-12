@@ -1,0 +1,13 @@
+diff --git a/lib/bonuses/CBonusSystemNode.h b/lib/bonuses/CBonusSystemNode.h
+index 424b0a4e5..000000000 100644
+--- a/lib/bonuses/CBonusSystemNode.h
++++ b/lib/bonuses/CBonusSystemNode.h
+@@ -126,6 +126,8 @@ public:
+ 	const BonusList & getRawBonusList() const;
+ 	BonusNodeType getNodeType() const;
+ 	const TCNodesVector & getParentNodes() const;
++	/// Returns nodes attached with propagation semantics, as distinct from source-only inheritance.
++	const TNodesVector & getPropagationParentNodes() const { return parentsToPropagate; }
+ 
+ 	void nodeHasChanged();
+ 

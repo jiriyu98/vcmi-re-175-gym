@@ -1,0 +1,119 @@
+# Profile snapshot restore lifecycle stages in pinned VCMI.
+diff --git a/lib/battle/BattleInfo.cpp b/lib/battle/BattleInfo.cpp
+--- a/lib/battle/BattleInfo.cpp
++++ b/lib/battle/BattleInfo.cpp
+@@ -33,8 +33,25 @@
+ #include "../ObstacleHandler.h"
+ 
+ #include <vstd/RNG.h>
++#include <chrono>
+ 
+ VCMI_LIB_NAMESPACE_BEGIN
++
++namespace
++{
++thread_local bool profileBattleSnapshotRuntime = false;
++thread_local BattleSnapshotRuntimeProfile battleSnapshotRuntimeProfile;
++}
++
++void setBattleSnapshotRuntimeProfiling(bool enabled)
++{
++	profileBattleSnapshotRuntime = enabled;
++}
++
++BattleSnapshotRuntimeProfile getBattleSnapshotRuntimeProfile()
++{
++	return battleSnapshotRuntimeProfile;
++}
+ 
+ const SideInBattle & BattleInfo::getSide(BattleSide side) const
+ {
+@@ -77,11 +94,25 @@
+ 
+ void BattleInfo::localInit(bool snapshotRestore)
+ {
++	const bool profileSnapshotInit = snapshotRestore && profileBattleSnapshotRuntime;
++	auto profileMark = std::chrono::steady_clock::time_point{};
++	if(profileSnapshotInit)
++	{
++		++battleSnapshotRuntimeProfile.calls;
++		profileMark = std::chrono::steady_clock::now();
++	}
+ 	for(BattleSide i : { BattleSide::ATTACKER, BattleSide::DEFENDER})
+ 	{
+ 		auto * armyObj = battleGetArmyObject(i);
+ 		armyObj->battle = this;
+ 		armyObj->attachTo(*this);
++	}
++	if(profileSnapshotInit)
++	{
++		auto profileNow = std::chrono::steady_clock::now();
++		battleSnapshotRuntimeProfile.armyLinksNanoseconds += static_cast<uint64_t>(
++			std::chrono::duration_cast<std::chrono::nanoseconds>(profileNow - profileMark).count());
++		profileMark = profileNow;
+ 	}
+ 
+ 	for(auto & s : stacks)
+@@ -91,8 +122,21 @@
+ 		else
+ 			s->localInit(this);
+ 	}
++	if(profileSnapshotInit)
++	{
++		auto profileNow = std::chrono::steady_clock::now();
++		battleSnapshotRuntimeProfile.stackLinksNanoseconds += static_cast<uint64_t>(
++			std::chrono::duration_cast<std::chrono::nanoseconds>(profileNow - profileMark).count());
++		profileMark = profileNow;
++	}
+ 
+ 	exportBonuses();
++	if(profileSnapshotInit)
++	{
++		auto profileNow = std::chrono::steady_clock::now();
++		battleSnapshotRuntimeProfile.battleBonusExportNanoseconds += static_cast<uint64_t>(
++			std::chrono::duration_cast<std::chrono::nanoseconds>(profileNow - profileMark).count());
++	}
+ }
+ 
+ 
+@@ -577,7 +621,17 @@
+ 
+ BattleInfo::~BattleInfo()
+ {
+-	stacks.clear();
++	if(profileBattleSnapshotRuntime)
++	{
++		const auto profileMark = std::chrono::steady_clock::now();
++		stacks.clear();
++		battleSnapshotRuntimeProfile.stackDestructionNanoseconds += static_cast<uint64_t>(
++			std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - profileMark).count());
++	}
++	else
++	{
++		stacks.clear();
++	}
+ 
+ 	for(auto i : {BattleSide::ATTACKER, BattleSide::DEFENDER})
+ 		if(auto * _armyObj = battleGetArmyObject(i))
+diff --git a/lib/battle/BattleInfo.h b/lib/battle/BattleInfo.h
+--- a/lib/battle/BattleInfo.h
++++ b/lib/battle/BattleInfo.h
+@@ -28,6 +28,18 @@
+ class BinarySerializer;
+ class BinaryDeserializer;
+ struct BattleLayout;
++
++struct DLL_LINKAGE BattleSnapshotRuntimeProfile
++{
++	uint64_t calls = 0;
++	uint64_t stackDestructionNanoseconds = 0;
++	uint64_t armyLinksNanoseconds = 0;
++	uint64_t stackLinksNanoseconds = 0;
++	uint64_t battleBonusExportNanoseconds = 0;
++};
++
++DLL_LINKAGE void setBattleSnapshotRuntimeProfiling(bool enabled);
++DLL_LINKAGE BattleSnapshotRuntimeProfile getBattleSnapshotRuntimeProfile();
+ 
+ class DLL_LINKAGE BattleInfo : public CBonusSystemNode, public CBattleInfoCallback, public IBattleState, public GameCallbackHolder
+ {

@@ -1,0 +1,59 @@
+# Skip propagated bonus cleanup on a doomed snapshot BattleInfo root.
+diff --git a/lib/bonuses/CBonusSystemNode.cpp b/lib/bonuses/CBonusSystemNode.cpp
+--- a/lib/bonuses/CBonusSystemNode.cpp
++++ b/lib/bonuses/CBonusSystemNode.cpp
+@@ -272,10 +272,11 @@
+ void CBonusSystemNode::detachFrom(CBonusSystemNode & parent)
+ {
+ 	assert(vstd::contains(parentsToPropagate, &parent));
++	const bool parentWillBeDestroyed = parent.snapshotReplacementDestruction;
+ 
+ 	if(!isHypothetic())
+ 	{
+-		if(!parent.actsAsBonusSourceOnly())
++		if(!parent.actsAsBonusSourceOnly() && !parentWillBeDestroyed)
+ 			removedRedDescendant(parent);
+ 	}
+ 
+@@ -301,7 +302,8 @@
+ 				nodeShortInfo(), static_cast<int>(nodeType), parent.nodeShortInfo(), static_cast<int>(parent.nodeType));
+ 		}
+ 	}
+-	parent.nodeHasChanged();
++	if(!parentWillBeDestroyed)
++		parent.nodeHasChanged();
+ }
+ 
+ 
+@@ -463,6 +465,12 @@
+ 
+ 	while(!parentsToInherit.empty())
+ 		detachFromSource(*parentsToInherit.front());
++}
++
++void CBonusSystemNode::prepareForSnapshotReplacementDestruction()
++{
++	// BattleInfo is a graph root. Its own parent links, if any, must remain fully detached.
++	snapshotReplacementDestruction = parentsToPropagate.empty();
+ }
+ 
+ bool CBonusSystemNode::isIndependentNode() const
+diff --git a/lib/bonuses/CBonusSystemNode.h b/lib/bonuses/CBonusSystemNode.h
+--- a/lib/bonuses/CBonusSystemNode.h
++++ b/lib/bonuses/CBonusSystemNode.h
+@@ -58,6 +58,7 @@
+ 
+ 	BonusNodeType nodeType;
+ 	bool isHypotheticNode;
++	bool snapshotReplacementDestruction = false;
+ 
+ 	mutable BonusList cachedBonuses;
+ 	mutable int32_t cachedLast;
+@@ -115,6 +116,7 @@
+ 	void detachFrom(CBonusSystemNode & parent);
+ 	void detachFromSource(const CBonusSystemNode & parent);
+ 	void detachFromAll();
++	void prepareForSnapshotReplacementDestruction();
+ 	virtual void addNewBonus(const std::shared_ptr<Bonus>& b);
+ 	void accumulateBonus(const std::shared_ptr<Bonus>& b); //add value of bonus with same type/subtype or create new
+ 

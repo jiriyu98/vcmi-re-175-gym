@@ -1,0 +1,184 @@
+diff --git a/include/vcmi/scripting/Service.h b/include/vcmi/scripting/Service.h
+index 09da851..fdba398 100644
+--- a/include/vcmi/scripting/Service.h
++++ b/include/vcmi/scripting/Service.h
+@@ -37,6 +37,8 @@ public:
+ 	/// additional runtime state can use their regular persistence contract.
+ 	virtual void runSnapshot(const JsonNode & snapshotState);
+ 	virtual void runSnapshot(ServerCallback * server, const JsonNode & snapshotState);
++	/// Validate snapshot state without applying it to this context.
++	virtual void validateSnapshotState(const JsonNode & snapshotState);
+ 
+ 	virtual JsonNode callGlobal(const std::string & name, const JsonNode & parameters) = 0;
+ 	virtual JsonNode callGlobal(ServerCallback * server, const std::string & name, const JsonNode & parameters) = 0;
+diff --git a/lib/CScriptingModule.cpp b/lib/CScriptingModule.cpp
+index c03fbce..6300344 100644
+--- a/lib/CScriptingModule.cpp
++++ b/lib/CScriptingModule.cpp
+@@ -34,6 +34,11 @@ void Context::runSnapshot(ServerCallback * server, const JsonNode & snapshotStat
+ 	run(server, snapshotState);
+ }
+ 
++void Context::validateSnapshotState(const JsonNode & snapshotState)
++{
++	(void)snapshotState;
++}
++
+ JsonNode Context::saveSnapshotState()
+ {
+ 	return saveState();
+diff --git a/lib/ScriptHandler.cpp b/lib/ScriptHandler.cpp
+index eea61e4..e5e386d 100644
+--- a/lib/ScriptHandler.cpp
++++ b/lib/ScriptHandler.cpp
+@@ -213,6 +213,35 @@ JsonNode PoolImpl::saveSnapshotState()
+ 	return state;
+ }
+ 
++void PoolImpl::validateSnapshotState(const JsonNode & data) const
++{
++	if(data.isNull())
++		return;
++	if(!data.isStruct())
++		throw std::runtime_error("Malformed scripting state in battle snapshot");
++	const auto * scriptHandler = dynamic_cast<const ScriptHandler *>(env->services()->scripts());
++	for(const auto & scriptEntry : data.Struct())
++	{
++		const JsonNode & payload = scriptEntry.second;
++		if(!payload.isStruct() || !payload["functionUpvalues"].isStruct())
++			continue;
++		bool containsRuntimeClosure = false;
++		for(const auto & function : payload["functionUpvalues"].Struct())
++			containsRuntimeClosure = containsRuntimeClosure
++				|| (function.second.isStruct() && function.second.Struct().count("bytecode") != 0);
++		if(!containsRuntimeClosure)
++			continue;
++
++		const Script * script = nullptr;
++		if(scriptHandler)
++			script = scriptHandler->resolveScript(scriptEntry.first);
++		if(!script)
++			throw std::runtime_error("Cannot validate runtime closure for unknown script '" + scriptEntry.first + "'");
++		auto context = script->createContext(env);
++		context->validateSnapshotState(payload);
++	}
++}
++
+ void PoolImpl::restoreSnapshotState(const JsonNode & data)
+ {
+ 	cache.clear();
+diff --git a/lib/ScriptHandler.h b/lib/ScriptHandler.h
+index 6efd672..c641f0a 100644
+--- a/lib/ScriptHandler.h
++++ b/lib/ScriptHandler.h
+@@ -79,6 +79,7 @@ public:
+ 
+ 	void serializeState(const bool saving, JsonNode & data) override;
+ 	JsonNode saveSnapshotState();
++	void validateSnapshotState(const JsonNode & data) const;
+ 	void restoreSnapshotState(const JsonNode & data);
+ 	void restoreSnapshotState(const JsonNode & data, uint64_t snapshotEpoch);
+ 	uint64_t snapshotMutationEpoch() const;
+diff --git a/scripting/lua/LuaScriptingContext.cpp b/scripting/lua/LuaScriptingContext.cpp
+index 979ef77..c9b0885 100644
+--- a/scripting/lua/LuaScriptingContext.cpp
++++ b/scripting/lua/LuaScriptingContext.cpp
+@@ -1184,6 +1184,58 @@ JsonNode LuaContext::saveSnapshotState()
+ 	return cachedSnapshotState;
+ }
+ 
++void LuaContext::validateSnapshotState(const JsonNode & snapshotState)
++{
++	const JsonNode & functionUpvalues = snapshotState["functionUpvalues"];
++	if(functionUpvalues.isNull())
++		return;
++	if(!functionUpvalues.isStruct())
++		throw std::runtime_error("Malformed Lua closure snapshot container");
++	for(const auto & function : functionUpvalues.Struct())
++	{
++		if(!function.second.isStruct() || function.second.Struct().count("bytecode") == 0)
++			continue;
++		if(!function.second["bytecode"].isString())
++			throw std::runtime_error("Malformed Lua runtime closure bytecode in battle snapshot");
++		std::string bytecode;
++		if(!decodeLuaSnapshotBytecode(function.second["bytecode"].String(), bytecode))
++			throw std::runtime_error("Malformed Lua runtime closure bytecode in battle snapshot");
++		if(luaL_loadbuffer(L, bytecode.data(), bytecode.size(), "@battle-gym-snapshot-preflight") != 0)
++		{
++			const std::string error = lua_isstring(L, -1) ? lua_tostring(L, -1) : "invalid bytecode";
++			lua_pop(L, 1);
++			throw std::runtime_error("Could not load Lua runtime closure from battle snapshot: " + error);
++		}
++		const int functionIndex = lua_gettop(L);
++		size_t upvalueIndex = 0;
++		for(const auto & upvalue : function.second["upvalues"].Vector())
++		{
++			if(!upvalue.isVector() || upvalue.Vector().empty() || !upvalue[0].isString())
++			{
++				lua_pop(L, 1);
++				throw std::runtime_error("Malformed Lua runtime closure upvalue in battle snapshot");
++			}
++			const char * name = lua_getupvalue(L, functionIndex, static_cast<int>(upvalueIndex + 1));
++			if(!name || name != upvalue[0].String())
++			{
++				if(name)
++					lua_pop(L, 1);
++				lua_pop(L, 1);
++				throw std::runtime_error("Lua runtime closure shape differs from battle snapshot");
++			}
++			lua_pop(L, 1);
++			++upvalueIndex;
++		}
++		const char * extraUpvalue = lua_getupvalue(L, functionIndex, static_cast<int>(upvalueIndex + 1));
++		if(extraUpvalue)
++		{
++			lua_pop(L, 2);
++			throw std::runtime_error("Lua runtime closure shape differs from battle snapshot");
++		}
++		lua_pop(L, 1);
++	}
++}
++
+ void LuaContext::markSnapshotStateDirty(lua_State * state)
+ {
+ 	lua_pushlightuserdata(state, &SNAPSHOT_DIRTY_REGISTRY_KEY);
+diff --git a/scripting/lua/LuaScriptingContext.h b/scripting/lua/LuaScriptingContext.h
+index f3bfb1e..078d396 100644
+--- a/scripting/lua/LuaScriptingContext.h
++++ b/scripting/lua/LuaScriptingContext.h
+@@ -54,6 +54,7 @@ public:
+ 
+ 	JsonNode saveState() override;
+ 	JsonNode saveSnapshotState() override;
++	void validateSnapshotState(const JsonNode & snapshotState) override;
+ 	static void markSnapshotStateDirty(lua_State * state);
+ 	uint64_t snapshotStateRevision() const override { return snapshotStateRevisionValue; }
+ 	void runSnapshot(const JsonNode & snapshotState) override;
+diff --git a/server/CGameHandler.cpp b/server/CGameHandler.cpp
+index 834447f..53338bb 100644
+--- a/server/CGameHandler.cpp
++++ b/server/CGameHandler.cpp
+@@ -597,6 +597,11 @@ JsonNode CGameHandler::saveServerScriptStateForBattleSnapshot()
+ 	return serverScripts->saveSnapshotState();
+ }
+ 
++void CGameHandler::validateServerScriptStateForBattleSnapshot(const JsonNode & state) const
++{
++	serverScripts->validateSnapshotState(state);
++}
++
+ void CGameHandler::restoreServerScriptStateForBattleSnapshot(const JsonNode & state)
+ {
+ 	restoreServerScriptStateForBattleSnapshot(state, 0);
+diff --git a/server/CGameHandler.h b/server/CGameHandler.h
+index 6f3daae..194a186 100644
+--- a/server/CGameHandler.h
++++ b/server/CGameHandler.h
+@@ -317,6 +317,7 @@ public:
+ #if SCRIPTING_ENABLED
+ 	void initializeServerScriptsForBattleGym();
+ 	JsonNode saveServerScriptStateForBattleSnapshot();
++	void validateServerScriptStateForBattleSnapshot(const JsonNode & state) const;
+ 	void restoreServerScriptStateForBattleSnapshot(const JsonNode & state);
+ 	void restoreServerScriptStateForBattleSnapshot(const JsonNode & state, uint64_t snapshotEpoch);
+ 	uint64_t serverScriptSnapshotEpoch() const;

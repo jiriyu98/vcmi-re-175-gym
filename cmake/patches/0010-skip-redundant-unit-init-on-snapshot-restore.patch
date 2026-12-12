@@ -1,0 +1,134 @@
+diff --git a/lib/CStack.cpp b/lib/CStack.cpp
+--- a/lib/CStack.cpp
++++ b/lib/CStack.cpp
+@@ -67,6 +67,16 @@
+ 
+ void CStack::localInit(BattleInfo * battleInfo)
+ {
++	localInit(battleInfo, false);
++}
++
++void CStack::localInitForSnapshot(BattleInfo * battleInfo)
++{
++	localInit(battleInfo, true);
++}
++
++void CStack::localInit(BattleInfo * battleInfo, bool snapshotRestore)
++{
+ 	battle = battleInfo;
+ 	assert(typeID.hasValue());
+ 
+@@ -82,8 +92,13 @@
+ 		attachTo(*army);
+ 		attachToSource(*typeID.toCreature());
+ 	}
+-	CUnitState::localInit(this); //it causes execution of the CStack::isOnNativeTerrain where nativeTerrain will be considered
+-	position = initialPosition;
++	if(snapshotRestore)
++		CUnitState::localInitForSnapshot(this);
++	else
++	{
++		CUnitState::localInit(this); //it causes execution of the CStack::isOnNativeTerrain where nativeTerrain will be considered
++		position = initialPosition;
++	}
+ }
+ 
+ ui32 CStack::level() const
+diff --git a/lib/CStack.h b/lib/CStack.h
+--- a/lib/CStack.h
++++ b/lib/CStack.h
+@@ -54,6 +54,7 @@
+ 	std::string nodeName() const override;
+ 
+ 	void localInit(BattleInfo * battleInfo);
++	void localInitForSnapshot(BattleInfo * battleInfo);
+ 	std::string getName() const; //plural or singular
+ 
+ 	bool canBeHealed() const; //for first aid tent - only harmed stacks that are not war machines
+@@ -112,6 +113,7 @@
+ 
+ private:
+ 	template <typename Handler> void serializeBattleSnapshotImpl(Handler & h);
++	void localInit(BattleInfo * battleInfo, bool snapshotRestore);
+ 	const BattleInfo * battle; //do not serialize
+ };
+ 
+diff --git a/lib/battle/BattleInfo.cpp b/lib/battle/BattleInfo.cpp
+--- a/lib/battle/BattleInfo.cpp
++++ b/lib/battle/BattleInfo.cpp
+@@ -67,6 +67,16 @@
+ 
+ void BattleInfo::localInit()
+ {
++	localInit(false);
++}
++
++void BattleInfo::localInitForSnapshot()
++{
++	localInit(true);
++}
++
++void BattleInfo::localInit(bool snapshotRestore)
++{
+ 	for(BattleSide i : { BattleSide::ATTACKER, BattleSide::DEFENDER})
+ 	{
+ 		auto * armyObj = battleGetArmyObject(i);
+@@ -75,7 +85,12 @@
+ 	}
+ 
+ 	for(auto & s : stacks)
+-		s->localInit(this);
++	{
++		if(snapshotRestore)
++			s->localInitForSnapshot(this);
++		else
++			s->localInit(this);
++	}
+ 
+ 	exportBonuses();
+ }
+diff --git a/lib/battle/BattleInfo.h b/lib/battle/BattleInfo.h
+--- a/lib/battle/BattleInfo.h
++++ b/lib/battle/BattleInfo.h
+@@ -173,11 +173,13 @@
+ 	const CGHeroInstance * getHero(const PlayerColor & player) const; //returns fighting hero that belongs to given player
+ 
+ 	void localInit();
++	void localInitForSnapshot();
+ 	static std::unique_ptr<BattleInfo> setupBattle(IGameInfoCallback *cb, const int3 & tile, TerrainId, const BattleField & battlefieldType, BattleSideArray<const CArmedInstance *> armies, BattleSideArray<const CGHeroInstance *> heroes, const BattleLayout & layout, const CGTownInstance * town);
+ 
+ 	BattleSide whatSide(const PlayerColor & player) const;
+ 
+ protected:
++	void localInit(bool snapshotRestore);
+ #if SCRIPTING_ENABLED
+ 	scripting::Pool * getContextPool() const override;
+ #endif
+diff --git a/lib/battle/CUnitState.cpp b/lib/battle/CUnitState.cpp
+--- a/lib/battle/CUnitState.cpp
++++ b/lib/battle/CUnitState.cpp
+@@ -826,6 +826,12 @@
+ 	health.init();
+ }
+ 
++void CUnitState::localInitForSnapshot(const IUnitEnvironment * env_)
++{
++	env = env_;
++	shots.setEnv(env);
++}
++
+ void CUnitState::reset()
+ {
+ 	cloned = false;
+diff --git a/lib/battle/CUnitState.h b/lib/battle/CUnitState.h
+--- a/lib/battle/CUnitState.h
++++ b/lib/battle/CUnitState.h
+@@ -337,6 +337,8 @@
+ 	HealInfo heal(int64_t & amount, EHealLevel level, EHealPower power) override;
+ 
+ 	void localInit(const IUnitEnvironment * env_);
++	/// Restore-time binding for snapshots that immediately load all unit runtime fields.
++	void localInitForSnapshot(const IUnitEnvironment * env_);
+ 	void serializeJson(JsonSerializeFormat & handler);
+ 
+ 	FactionID getFactionID() const override;

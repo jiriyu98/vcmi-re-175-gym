@@ -1,0 +1,179 @@
+diff --git a/server/battles/BattleProcessor.cpp b/server/battles/BattleProcessor.cpp
+index 7823aa3b3..9680c6334 100644
+--- a/server/battles/BattleProcessor.cpp
++++ b/server/battles/BattleProcessor.cpp
+@@ -97,7 +97,8 @@ void BattleProcessor::restartBattle(const BattleID & battleID, const CArmedInsta
+ }
+ 
+ void BattleProcessor::startBattle(const CArmedInstance *army1, const CArmedInstance *army2, int3 tile,
+-								const CGHeroInstance *hero1, const CGHeroInstance *hero2, const BattleLayout & layout, const CGTownInstance *town)
++								const CGHeroInstance *hero1, const CGHeroInstance *hero2, const BattleLayout & layout, const CGTownInstance *town,
++								const BattleField & battlefieldOverride)
+ {
+ 	assert(gameHandler->gameState().getBattle(army1->getOwner()) == nullptr);
+ 	assert(gameHandler->gameState().getBattle(army2->getOwner()) == nullptr);
+@@ -105,7 +106,7 @@ void BattleProcessor::startBattle(const CArmedInstance *army1, const CArmedInsta
+ 	BattleSideArray<const CArmedInstance *> armies{army1, army2};
+ 	BattleSideArray<const CGHeroInstance*>heroes{hero1, hero2};
+ 
+-	auto battleID = setupBattle(tile, armies, heroes, layout, town); //initializes stacks, places creatures on battlefield, blocks and informs player interfaces
++	auto battleID = setupBattle(tile, armies, heroes, layout, town, battlefieldOverride); //initializes stacks, places creatures on battlefield, blocks and informs player interfaces
+ 
+ 	const auto * battle = gameHandler->gameState().getBattle(battleID);
+ 	assert(battle);
+@@ -149,7 +150,7 @@ void BattleProcessor::startBattle(const CArmedInstance *army1, const CArmedInsta
+ 		nullptr);
+ }
+ 
+-BattleID BattleProcessor::setupBattle(int3 tile, BattleSideArray<const CArmedInstance *> armies, BattleSideArray<const CGHeroInstance *> heroes, const BattleLayout & layout, const CGTownInstance *town)
++BattleID BattleProcessor::setupBattle(int3 tile, BattleSideArray<const CArmedInstance *> armies, BattleSideArray<const CGHeroInstance *> heroes, const BattleLayout & layout, const CGTownInstance *town, const BattleField & battlefieldOverride)
+ {
+ 	const auto & t = *gameHandler->gameInfo().getTile(tile);
+ 	TerrainId terrain = t.getTerrainID();
+@@ -158,14 +159,16 @@ BattleID BattleProcessor::setupBattle(int3 tile, BattleSideArray<const CArmedIns
+ 	else if (gameHandler->gameState().getMap().isCoastalTile(tile)) //coastal tile is always ground
+ 		terrain = ETerrainId::SAND;
+ 
+-	BattleField battlefieldType = gameHandler->gameState().battleGetBattlefieldType(tile, gameHandler->getRandomGenerator());
++	BattleField battlefieldType = battlefieldOverride == BattleField::NONE
++		? gameHandler->gameState().battleGetBattlefieldType(tile, gameHandler->getRandomGenerator())
++		: battlefieldOverride;
+ 
+-	if (town)
++	if (town && battlefieldOverride == BattleField::NONE)
+ 	{
+ 		const TerrainType* terrainData = LIBRARY->terrainTypeHandler->getById(terrain);
+ 		battlefieldType = BattleField(*RandomGeneratorUtil::nextItem(terrainData->battleFields, gameHandler->getRandomGenerator()));
+ 	}
+-	else if (heroes[BattleSide::ATTACKER] && heroes[BattleSide::ATTACKER]->inBoat() && heroes[BattleSide::DEFENDER] && heroes[BattleSide::DEFENDER]->inBoat())
++	else if (battlefieldOverride == BattleField::NONE && heroes[BattleSide::ATTACKER] && heroes[BattleSide::ATTACKER]->inBoat() && heroes[BattleSide::DEFENDER] && heroes[BattleSide::DEFENDER]->inBoat())
+ 		battlefieldType = BattleField(*LIBRARY->identifiers()->getIdentifier("core", "battlefield.ship_to_ship"));
+ 
+ 	//send info about battles
+@@ -305,3 +308,8 @@ void BattleProcessor::battleFinalize(const BattleID & battleID, const BattleResu
+ {
+ 	resultProcessor->battleFinalize(battleID, result);
+ }
++
++void BattleProcessor::clearForBattleSnapshot(const BattleID & battleID)
++{
++	resultProcessor->clearForBattleSnapshot(battleID);
++}
+diff --git a/server/battles/BattleProcessor.h b/server/battles/BattleProcessor.h
+index 058f9eac3..c29570fb7 100644
+--- a/server/battles/BattleProcessor.h
++++ b/server/battles/BattleProcessor.h
+@@ -47,7 +47,7 @@ class BattleProcessor : boost::noncopyable
+ 	void engageIntoBattle(PlayerColor player);
+ 
+ 	bool checkBattleStateChanges(const CBattleInfoCallback & battle);
+-	BattleID setupBattle(int3 tile, BattleSideArray<const CArmedInstance *> armies, BattleSideArray<const CGHeroInstance *> heroes, const BattleLayout & layout, const CGTownInstance *town);
++	BattleID setupBattle(int3 tile, BattleSideArray<const CArmedInstance *> armies, BattleSideArray<const CGHeroInstance *> heroes, const BattleLayout & layout, const CGTownInstance *town, const BattleField & battlefieldOverride);
+ 
+ 	bool makeAutomaticBattleAction(const CBattleInfoCallback & battle, const BattleAction & ba);
+ 
+@@ -58,7 +58,7 @@ public:
+ 	~BattleProcessor();
+ 
+ 	/// Starts battle with specified parameters
+-	void startBattle(const CArmedInstance *army1, const CArmedInstance *army2, int3 tile, const CGHeroInstance *hero1, const CGHeroInstance *hero2, const BattleLayout & layout, const CGTownInstance *town);
++	void startBattle(const CArmedInstance *army1, const CArmedInstance *army2, int3 tile, const CGHeroInstance *hero1, const CGHeroInstance *hero2, const BattleLayout & layout, const CGTownInstance *town, const BattleField & battlefieldOverride = BattleField::NONE);
+ 	/// Starts battle between two armies (which can also be heroes) at position of 2nd object
+ 	void startBattle(const CArmedInstance *army1, const CArmedInstance *army2);
+ 	/// Restart ongoing battle and end previous battle
+@@ -71,6 +71,7 @@ public:
+ 	void endBattleConfirm(const BattleID & battleID);
+ 	/// Applies results of a battle after potential levelup
+ 	void battleFinalize(const BattleID & battleID, const BattleResult & result);
++	void clearForBattleSnapshot(const BattleID & battleID);
+ 
+ 	template <typename Handler> void serialize(Handler &h)
+ 	{
+diff --git a/server/battles/BattleResultProcessor.cpp b/server/battles/BattleResultProcessor.cpp
+index f5bbe1ea5..537734195 100644
+--- a/server/battles/BattleResultProcessor.cpp
++++ b/server/battles/BattleResultProcessor.cpp
+@@ -692,3 +692,9 @@ bool BattleResultProcessor::battleIsEnding(const CBattleInfoCallback & battle) c
+ {
+ 	return battleResults.count(battle.getBattle()->getBattleID()) != 0;
+ }
++
++void BattleResultProcessor::clearForBattleSnapshot(const BattleID & battleID)
++{
++	battleResults.erase(battleID);
++	finishingBattles.erase(battleID);
++}
+diff --git a/server/battles/BattleResultProcessor.h b/server/battles/BattleResultProcessor.h
+index 4190ab91e..5e5d16ad9 100644
+--- a/server/battles/BattleResultProcessor.h
++++ b/server/battles/BattleResultProcessor.h
+@@ -76,6 +76,7 @@ public:
+ 	explicit BattleResultProcessor(CGameHandler * gameHandler);
+ 
+ 	bool battleIsEnding(const CBattleInfoCallback & battle) const;
++	void clearForBattleSnapshot(const BattleID & battleID);
+ 
+ 	void setBattleResult(const CBattleInfoCallback & battle, EBattleResult resultType, BattleSide victoriusSide);
+ 	void endBattle(const CBattleInfoCallback & battle); //ends battle
+diff --git a/server/queries/BattleQueries.cpp b/server/queries/BattleQueries.cpp
+index dfcfb98fa..2115c8c23 100644
+--- a/server/queries/BattleQueries.cpp
++++ b/server/queries/BattleQueries.cpp
+@@ -85,6 +85,11 @@ CBattleDialogQuery::CBattleDialogQuery(CGameHandler * owner, const IBattleInfo *
+ 	addPlayer(bi->getSidePlayer(BattleSide::DEFENDER));
+ }
+ 
++bool CBattleDialogQuery::isForBattle(const BattleID & battleID) const
++{
++	return bi && bi->getBattleID() == battleID;
++}
++
+ void CBattleDialogQuery::onRemoval(PlayerColor color)
+ {
+ 	// answer to this query was already processed when handling 1st player
+diff --git a/server/queries/BattleQueries.h b/server/queries/BattleQueries.h
+index 8df9d09c2..361ebbc50 100644
+--- a/server/queries/BattleQueries.h
++++ b/server/queries/BattleQueries.h
+@@ -42,5 +42,6 @@ class CBattleDialogQuery : public CDialogQuery
+ 
+ public:
+ 	CBattleDialogQuery(CGameHandler * owner, const IBattleInfo * Bi, const std::optional<BattleResult> & Br);
++	bool isForBattle(const BattleID & battleID) const;
+ 	void onRemoval(PlayerColor color) override;
+ };
+diff --git a/server/queries/QueriesProcessor.cpp b/server/queries/QueriesProcessor.cpp
+index 81ffd8c26..116793098 100644
+--- a/server/queries/QueriesProcessor.cpp
++++ b/server/queries/QueriesProcessor.cpp
+@@ -96,6 +96,18 @@ void QueriesProcessor::popIfTop(const CQuery & query)
+ 			popQuery(color, topQuery(color));
+ }
+ 
++void QueriesProcessor::removeQueryWithoutCallbacks(QueryPtr query)
++{
++	for(auto it = queries.begin(); it != queries.end();)
++	{
++		it->second.erase(std::remove(it->second.begin(), it->second.end(), query), it->second.end());
++		if(it->second.empty())
++			it = queries.erase(it);
++		else
++			++it;
++	}
++}
++
+ std::vector<std::shared_ptr<const CQuery>> QueriesProcessor::allQueries() const
+ {
+ 	std::vector<std::shared_ptr<const CQuery>> ret;
+diff --git a/server/queries/QueriesProcessor.h b/server/queries/QueriesProcessor.h
+index b46cd24fd..9968fa7f3 100644
+--- a/server/queries/QueriesProcessor.h
++++ b/server/queries/QueriesProcessor.h
+@@ -28,6 +28,7 @@ public:
+ 	void popQuery(QueryPtr query);
+ 	void popIfTop(const CQuery &query); //removes this query if it is at the top (otherwise, do nothing)
+ 	void popIfTop(QueryPtr query); //removes this query if it is at the top (otherwise, do nothing)
++	void removeQueryWithoutCallbacks(QueryPtr query); //used when restoring a battle search snapshot
+ 
+ 	QueryPtr topQuery(PlayerColor player);
+ 

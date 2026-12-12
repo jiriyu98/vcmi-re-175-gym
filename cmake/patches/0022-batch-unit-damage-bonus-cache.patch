@@ -1,0 +1,110 @@
+diff --git a/lib/battle/CUnitState.h b/lib/battle/CUnitState.h
+index 43a9e81dc..d3f51c5b1 100644
+--- a/lib/battle/CUnitState.h
++++ b/lib/battle/CUnitState.h
+@@ -326,6 +326,7 @@ public:
+ 
+ 	int getMinDamage(bool ranged) const override;
+ 	int getMaxDamage(bool ranged) const override;
++	std::array<int, 4> getDamageValues() const { return bonusCache.getDamageValues(); }
+ 
+ 	int getAttack(bool ranged) const override;
+ 	int getDefense(bool ranged) const override;
+diff --git a/lib/bonuses/BonusCache.cpp b/lib/bonuses/BonusCache.cpp
+index 924ac3de4..8b52cc1e9 100644
+--- a/lib/bonuses/BonusCache.cpp
++++ b/lib/bonuses/BonusCache.cpp
+@@ -44,6 +44,33 @@ int BonusCacheBase::getBonusValueImpl(BonusCacheEntry & currentValue, const CSel
+ 	}
+ }
+ 
++std::array<int, 4> BonusCacheBase::getBonusValuesImpl(const std::array<size_t, 4> & indices,
++	const CSelector & sharedSelector, const std::string & cachingStr, BonusCacheEntry * cache, const CSelector * selectors) const
++{
++	const int32_t treeVersion = target->getTreeVersion();
++	const bool allCached = std::all_of(indices.begin(), indices.end(), [&](size_t index)
++	{
++		return cache[index].version == treeVersion;
++	});
++	std::array<int, 4> values{};
++	if(allCached)
++	{
++		for(size_t valueIndex = 0; valueIndex < indices.size(); ++valueIndex)
++			values[valueIndex] = cache[indices[valueIndex]].value;
++		return values;
++	}
++
++	const auto bonuses = target->getBonuses(sharedSelector, cachingStr);
++	for(size_t valueIndex = 0; valueIndex < indices.size(); ++valueIndex)
++	{
++		const size_t selectorIndex = indices[valueIndex];
++		values[valueIndex] = bonuses->valOfBonuses(selectors[selectorIndex]);
++		cache[selectorIndex].value = values[valueIndex];
++		cache[selectorIndex].version = target->getTreeVersion();
++	}
++	return values;
++}
++
+ BonusValueCache::BonusValueCache(const IBonusBearer * target, const CSelector & selector)
+ 	:BonusCacheBase(target),selector(selector)
+ {}
+@@ -207,4 +234,13 @@ const UnitBonusValuesProxy::SelectorsArray * UnitBonusValuesProxy::generateSelec
+ 	return &selectors;
+ }
+ 
++std::array<int, 4> UnitBonusValuesProxy::getDamageValues() const
++{
++	static const std::array<size_t, 4> damageIndices = {
++		MIN_DAMAGE_MELEE, MAX_DAMAGE_MELEE, MIN_DAMAGE_RANGED, MAX_DAMAGE_RANGED};
++	static const CSelector damageTypeSelector = Selector::type()(BonusType::CREATURE_DAMAGE);
++	static const std::string damageCacheKey = "unit_creature_damage_values";
++	return cache.getBonusValues(damageIndices, damageTypeSelector, damageCacheKey);
++}
++
+ VCMI_LIB_NAMESPACE_END
+diff --git a/lib/bonuses/BonusCache.h b/lib/bonuses/BonusCache.h
+index 1989727c7..4a4e11ccd 100644
+--- a/lib/bonuses/BonusCache.h
++++ b/lib/bonuses/BonusCache.h
+@@ -12,6 +12,10 @@
+ 
+ #include "BonusSelector.h"
+ 
++#include <algorithm>
++#include <array>
++#include <string>
++
+ VCMI_LIB_NAMESPACE_BEGIN
+ 
+ enum class BonusCacheMode : int8_t
+@@ -50,6 +54,8 @@ protected:
+ 	};
+ 
+ 	int getBonusValueImpl(BonusCacheEntry & currentValue, const CSelector & selector, BonusCacheMode) const;
++	DLL_LINKAGE std::array<int, 4> getBonusValuesImpl(const std::array<size_t, 4> & indices,
++		const CSelector & sharedSelector, const std::string & cachingStr, BonusCacheEntry * cache, const CSelector * selectors) const;
+ };
+ 
+ /// Cache that tracks a single query to bonus system
+@@ -80,6 +86,12 @@ public:
+ 		return getBonusValueImpl(cache[index], (*selectors)[index], BonusCacheMode::VALUE);
+ 	}
+ 
++	std::array<int, 4> getBonusValues(const std::array<size_t, 4> & indices,
++		const CSelector & sharedSelector, const std::string & cachingStr) const
++	{
++		return getBonusValuesImpl(indices, sharedSelector, cachingStr, cache.data(), selectors->data());
++	}
++
+ 	int hasBonus(int index) const
+ 	{
+ 		return getBonusValueImpl(cache[index], (*selectors)[index], BonusCacheMode::PRESENCE);
+@@ -142,6 +154,8 @@ public:
+ 		return cache.hasBonus(index);
+ 	}
+ 
++	DLL_LINKAGE std::array<int, 4> getDamageValues() const;
++
+ private:
+ 	const SelectorsArray * generateSelectors();
+ 

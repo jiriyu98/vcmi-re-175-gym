@@ -1,0 +1,63 @@
+diff --git a/lib/spells/BattleSpellMechanics.cpp b/lib/spells/BattleSpellMechanics.cpp
+--- a/lib/spells/BattleSpellMechanics.cpp
++++ b/lib/spells/BattleSpellMechanics.cpp
+@@ -90,13 +90,11 @@
+ 	}
+ 
+ 	//helper function for rangeInHexes
+-	static std::set<ui16> getInRange(unsigned int center, int low, int high)
+-	{
+-		std::set<ui16> ret;
+-		if(low == 0)
+-		{
+-			ret.insert(center);
+-		}
++	static void addInRange(BattleHexArray & ret,
++		unsigned int center, int low, int high)
++	{
++		if(low == 0 && center < GameConstants::BFIELD_SIZE)
++			ret.insert(BattleHex(static_cast<si16>(center)));
+ 
+ 		std::pair<int, int> mainPointForLayer[6]; //A, B, C, D, E, F points
+ 		for(auto & elem : mainPointForLayer)
+@@ -118,7 +116,7 @@
+ 					for(int h=0; h<it; ++h)
+ 					{
+ 						if(isGoodHex(curHex))
+-							ret.insert(XYToHex(curHex));
++							ret.insert(BattleHex(static_cast<si16>(XYToHex(curHex))));
+ 						curHex = gotoDir(curHex, (v+2)%6);
+ 					}
+ 				}
+@@ -126,7 +124,6 @@
+ 			} //if(it>=low)
+ 		}
+ 
+-		return ret;
+ 	}
+ }
+ 
+@@ -630,14 +627,18 @@
+ 	using namespace SRSLPraserHelpers;
+ 
+ 	BattleHexArray ret;
+-	std::vector<int> rng = owner->getLevelInfo(getRangeLevel()).range;
++	const auto & rng = owner->getLevelInfo(getRangeLevel()).range;
++	BattleHexArray curLayer;
+ 
+ 	for(auto & elem : rng)
+ 	{
+-		std::set<ui16> curLayer = getInRange(centralHex.toInt(), elem, elem);
+-		//adding obtained hexes
+-		for(const auto & curLayer_it : curLayer)
+-			ret.insert(curLayer_it);
++		curLayer.clear();
++		addInRange(curLayer, centralHex.toInt(), elem, elem);
++		curLayer.sort([](const BattleHex & left, const BattleHex & right)
++		{
++			return left.toInt() < right.toInt();
++		});
++		ret.insert(curLayer);
+ 	}
+ 
+ 	return ret;

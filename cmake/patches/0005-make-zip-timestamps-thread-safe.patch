@@ -1,0 +1,24 @@
+diff --git a/lib/filesystem/CZipSaver.cpp b/lib/filesystem/CZipSaver.cpp
+index 83e018fb8..18275e774 100644
+--- a/lib/filesystem/CZipSaver.cpp
++++ b/lib/filesystem/CZipSaver.cpp
+@@ -23,7 +23,18 @@ CZipOutputStream::CZipOutputStream(CZipSaver * owner_, zipFile archive, const st
+ 	std::time_t t = time(nullptr);
+ 	fileInfo.dosDate = 0;
+ 
+-	struct tm * localTime = std::localtime(&t);
++	struct tm localTimeStorage;
++	{
++		// std::localtime returns a pointer to shared storage, so simultaneous
++		// archive creation can race while reading the timestamp fields below.
++		static std::mutex localTimeMutex;
++		std::lock_guard<std::mutex> lock(localTimeMutex);
++		const struct tm * localTime = std::localtime(&t);
++		if(localTime == nullptr)
++			throw std::runtime_error("CZipOutputStream: failed to convert archive timestamp");
++		localTimeStorage = *localTime;
++	}
++	const struct tm * localTime = &localTimeStorage;
+ 	fileInfo.tmz_date.tm_hour = localTime->tm_hour;
+ 	fileInfo.tmz_date.tm_mday = localTime->tm_mday;
+ 	fileInfo.tmz_date.tm_min  = localTime->tm_min;

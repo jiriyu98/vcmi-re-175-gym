@@ -1,0 +1,43 @@
+diff --git a/lib/battle/CBattleInfoCallback.cpp b/lib/battle/CBattleInfoCallback.cpp
+index 69335eb..789ea2e 100644
+--- a/lib/battle/CBattleInfoCallback.cpp
++++ b/lib/battle/CBattleInfoCallback.cpp
+@@ -1008,11 +1008,23 @@ bool CBattleInfoCallback::battleCanShoot(const battle::Unit * attacker, const Ba
+ 	if(!dest.isAvailable())
+ 		return false;
+ 
+-	const battle::Unit * defender = battleGetUnitByPos(dest);
+ 	if(!attacker)
+ 		return false;
+ 
+-	bool emptyHexAreaAttack = battleCanTargetEmptyHex(attacker);
++	return battleCanShoot(attacker, dest, battleCanTargetEmptyHex(attacker));
++}
++
++bool CBattleInfoCallback::battleCanShoot(const battle::Unit * attacker, const BattleHex & dest,
++	bool emptyHexAreaAttack) const
++{
++	RETURN_IF_NOT_BATTLE(false);
++
++	if(!dest.isAvailable())
++		return false;
++
++	const battle::Unit * defender = battleGetUnitByPos(dest);
++	if(!attacker)
++		return false;
+ 
+ 	if(!emptyHexAreaAttack)
+ 	{
+diff --git a/lib/battle/CBattleInfoCallback.h b/lib/battle/CBattleInfoCallback.h
+index 99f3bf7..d034cad 100644
+--- a/lib/battle/CBattleInfoCallback.h
++++ b/lib/battle/CBattleInfoCallback.h
+@@ -119,6 +119,8 @@ public:
+ 	bool battleCanTargetEmptyHex(const battle::Unit * attacker) const; //determines of stack with given ID can target empty hex to attack - currently used only for SPELL_LIKE_ATTACK shooting
+ 	bool battleCanAttackUnit(const battle::Unit * attacker, const battle::Unit * target) const; //determines if attacker can attack target (no spatial reasoning)
+ 	bool battleCanShoot(const battle::Unit * attacker, const BattleHex & dest) const; //determines if stack with given ID shoot at the selected destination
++	/// Same native shot check when the caller already computed battleCanTargetEmptyHex(attacker) for this state.
++	bool battleCanShoot(const battle::Unit * attacker, const BattleHex & dest, bool canTargetEmptyHex) const;
+ 	bool battleCanShoot(const battle::Unit * attacker) const; //determines if stack with given ID shoot in principle
+ 	bool isLongWeaponAttack(const battle::Unit * attacker, const battle::Unit * defender) const;
+ 	bool battleIsUnitBlocked(const battle::Unit * unit) const; //returns true if there is neighboring enemy stack

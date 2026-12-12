@@ -1,0 +1,2468 @@
+diff --git a/include/vcmi/scripting/Service.h b/include/vcmi/scripting/Service.h
+index c000ae052..09da851f8 100644
+--- a/include/vcmi/scripting/Service.h
++++ b/include/vcmi/scripting/Service.h
+@@ -33,6 +33,11 @@ public:
+ 	virtual void run(const JsonNode & initialState) = 0;
+ 	virtual void run(ServerCallback * server, const JsonNode & initialState) = 0;
+ 
++	/// Run a context from a battle-search snapshot. Contexts that have no
++	/// additional runtime state can use their regular persistence contract.
++	virtual void runSnapshot(const JsonNode & snapshotState);
++	virtual void runSnapshot(ServerCallback * server, const JsonNode & snapshotState);
++
+ 	virtual JsonNode callGlobal(const std::string & name, const JsonNode & parameters) = 0;
+ 	virtual JsonNode callGlobal(ServerCallback * server, const std::string & name, const JsonNode & parameters) = 0;
+ 
+@@ -47,6 +52,8 @@ public:
+ 	virtual void getGlobal(const std::string & name, JsonNode & value) = 0;
+ 
+ 	virtual JsonNode saveState() = 0;
++	virtual JsonNode saveSnapshotState();
++	virtual uint64_t snapshotStateRevision() const { return 0; }
+ };
+ 
+ class DLL_LINKAGE Script
+diff --git a/lib/CScriptingModule.cpp b/lib/CScriptingModule.cpp
+index 6db3cb41f..c03fbce26 100644
+--- a/lib/CScriptingModule.cpp
++++ b/lib/CScriptingModule.cpp
+@@ -12,6 +12,8 @@
+ #include "CScriptingModule.h"
+ 
+ #if SCRIPTING_ENABLED
++#include "json/JsonNode.h"
++
+ VCMI_LIB_NAMESPACE_BEGIN
+ 
+ namespace scripting
+@@ -21,6 +23,21 @@ ContextBase::ContextBase(vstd::CLoggerBase * logger_):
+     logger(logger_)
+ {
+ }
++
++void Context::runSnapshot(const JsonNode & snapshotState)
++{
++	run(snapshotState);
++}
++
++void Context::runSnapshot(ServerCallback * server, const JsonNode & snapshotState)
++{
++	run(server, snapshotState);
++}
++
++JsonNode Context::saveSnapshotState()
++{
++	return saveState();
++}
+ }
+ 
+ VCMI_LIB_NAMESPACE_END
+diff --git a/lib/ScriptHandler.cpp b/lib/ScriptHandler.cpp
+index 255705d2e..eea61e400 100644
+--- a/lib/ScriptHandler.cpp
++++ b/lib/ScriptHandler.cpp
+@@ -143,16 +143,24 @@ std::shared_ptr<Context> PoolImpl::getContext(const Script * script)
+ 
+ 	if(iter == cache.end())
+ 	{
++		const auto & key = script->getName();
++		const bool hasSavedState = state.isStruct() && state.Struct().count(key) != 0 && !state[key].isNull();
+ 		auto context = script->createContext(env);
+ 		cache[script] = context;
+ 
+-		const auto & key = script->getName();
+ 		const JsonNode & scriptState = state[key];
+ 
+ 		if(srv)
+-			context->run(srv, scriptState);
++			context->runSnapshot(srv, scriptState);
+ 		else
+-			context->run(scriptState);
++			context->runSnapshot(scriptState);
++		snapshotRevisionBaselines[key] = context->snapshotStateRevision();
++		if(!hasSavedState)
++		{
++			++snapshotEpoch;
++			hasCachedSnapshotState = false;
++			hasCachedSnapshotFingerprint = false;
++		}
+ 
+ 		return context;
+ 	}
+@@ -175,26 +183,105 @@ void PoolImpl::serializeState(const bool saving, JsonNode & data)
+ 
+ 			data = state;
+ 		}
++		hasCachedSnapshotState = false;
++		hasCachedSnapshotFingerprint = false;
+ 	}
+ 	else
+ 	{
+ 		state = data;
++		cache.clear();
++		snapshotRevisionBaselines.clear();
++		snapshotEpoch = 0;
++		hasCachedSnapshotState = false;
++		hasCachedSnapshotFingerprint = false;
+ 	}
+ }
+ 
+ JsonNode PoolImpl::saveSnapshotState()
+ {
++	const uint64_t currentEpoch = snapshotMutationEpoch();
++	if(hasCachedSnapshotState && cachedSnapshotEpoch == currentEpoch)
++		return state;
++
++	JsonNode updatedState = state;
+ 	for(auto & scriptAndContext : cache)
+-		state[scriptAndContext.first->getName()] = scriptAndContext.second->saveState();
++		updatedState[scriptAndContext.first->getName()] = scriptAndContext.second->saveSnapshotState();
++	state = std::move(updatedState);
++	cachedSnapshotEpoch = currentEpoch;
++	hasCachedSnapshotState = true;
++	hasCachedSnapshotFingerprint = false;
+ 	return state;
+ }
+ 
+ void PoolImpl::restoreSnapshotState(const JsonNode & data)
+ {
+ 	cache.clear();
++	snapshotRevisionBaselines.clear();
++	snapshotEpoch = 0;
++	state = data;
++	cachedSnapshotEpoch = 0;
++	hasCachedSnapshotState = false;
++	hasCachedSnapshotFingerprint = false;
++}
++
++void PoolImpl::restoreSnapshotState(const JsonNode & data, uint64_t snapshotEpoch_)
++{
++	cache.clear();
++	snapshotRevisionBaselines.clear();
++	snapshotEpoch = snapshotEpoch_;
+ 	state = data;
++	cachedSnapshotEpoch = snapshotEpoch_;
++	hasCachedSnapshotState = true;
++	hasCachedSnapshotFingerprint = false;
++}
++
++uint64_t PoolImpl::snapshotStateFingerprint()
++{
++	const uint64_t currentEpoch = snapshotMutationEpoch();
++	if(!hasCachedSnapshotState || cachedSnapshotEpoch != currentEpoch)
++		saveSnapshotState();
++	if(!hasCachedSnapshotFingerprint)
++	{
++		cachedSnapshotFingerprint = state.fingerprint();
++		hasCachedSnapshotFingerprint = true;
++	}
++	return cachedSnapshotFingerprint;
++}
++
++uint64_t PoolImpl::snapshotMutationEpoch() const
++{
++	bool changed = false;
++	uint64_t hash = 14695981039346656037ull;
++	auto mix = [&hash](const void * data, size_t size)
++	{
++		const auto * bytes = static_cast<const unsigned char *>(data);
++		for(size_t i = 0; i < size; ++i)
++		{
++			hash ^= bytes[i];
++			hash *= 1099511628211ull;
++		}
++	};
++	for(const auto & context : cache)
++	{
++		const auto & name = context.first->getName();
++		const auto baseline = snapshotRevisionBaselines.find(name);
++		const uint64_t revision = context.second->snapshotStateRevision();
++		const uint64_t delta = baseline == snapshotRevisionBaselines.end() || revision < baseline->second
++			? revision + 1 : revision - baseline->second;
++		if(delta == 0)
++			continue;
++		changed = true;
++		mix(name.data(), name.size());
++		mix(&delta, sizeof(delta));
++	}
++	if(!changed)
++		return snapshotEpoch;
++	const uint64_t base = snapshotEpoch;
++	mix(&base, sizeof(base));
++	return hash;
+ }
+ 
++
+ ScriptHandler::ScriptHandler()
+ 	:erm(nullptr), lua(nullptr)
+ {
+diff --git a/lib/ScriptHandler.h b/lib/ScriptHandler.h
+index fd25a0556..6efd672ae 100644
+--- a/lib/ScriptHandler.h
++++ b/lib/ScriptHandler.h
+@@ -80,8 +80,17 @@ public:
+ 	void serializeState(const bool saving, JsonNode & data) override;
+ 	JsonNode saveSnapshotState();
+ 	void restoreSnapshotState(const JsonNode & data);
++	void restoreSnapshotState(const JsonNode & data, uint64_t snapshotEpoch);
++	uint64_t snapshotMutationEpoch() const;
++	uint64_t snapshotStateFingerprint();
+ private:
+ 	std::map<const Script *, std::shared_ptr<Context>> cache;
++	std::map<std::string, uint64_t> snapshotRevisionBaselines;
++	uint64_t snapshotEpoch = 0;
++	uint64_t cachedSnapshotEpoch = 0;
++	bool hasCachedSnapshotState = false;
++	uint64_t cachedSnapshotFingerprint = 0;
++	bool hasCachedSnapshotFingerprint = false;
+ 
+ 	JsonNode state;
+ 
+diff --git a/lib/bonuses/CBonusSystemNode.cpp b/lib/bonuses/CBonusSystemNode.cpp
+index 9365daa43..f2fd32056 100644
+--- a/lib/bonuses/CBonusSystemNode.cpp
++++ b/lib/bonuses/CBonusSystemNode.cpp
+@@ -557,6 +557,11 @@ const BonusList & CBonusSystemNode::getExportedBonusList() const
+ 	return exportedBonuses;
+ }
+ 
++const BonusList & CBonusSystemNode::getRawBonusList() const
++{
++	return bonuses;
++}
++
+ void CBonusSystemNode::limitBonuses(const BonusList &allBonuses, BonusList &out) const
+ {
+ 	assert(&allBonuses != &out); //todo should it work in-place?
+diff --git a/lib/bonuses/CBonusSystemNode.h b/lib/bonuses/CBonusSystemNode.h
+index 4b68236a0..424b0a4e5 100644
+--- a/lib/bonuses/CBonusSystemNode.h
++++ b/lib/bonuses/CBonusSystemNode.h
+@@ -124,6 +124,8 @@ public:
+ 
+ 	BonusList & getExportedBonusList();
+ 	const BonusList & getExportedBonusList() const;
++	/// Returns bonuses stored on this node, including bonuses propagated to it.
++	const BonusList & getRawBonusList() const;
+ 	BonusNodeType getNodeType() const;
+ 	const TCNodesVector & getParentNodes() const;
+ 
+diff --git a/lib/json/JsonNode.cpp b/lib/json/JsonNode.cpp
+index fc5158780..a71e9de9c 100644
+--- a/lib/json/JsonNode.cpp
++++ b/lib/json/JsonNode.cpp
+@@ -496,6 +496,78 @@ std::string JsonNode::toCompactString() const
+ 	return out.str();
+ }
+ 
++uint64_t JsonNode::fingerprint() const
++{
++	uint64_t hash = 14695981039346656037ull;
++	auto hashBytes = [&hash](const void * data, size_t size)
++	{
++		const auto * bytes = static_cast<const unsigned char *>(data);
++		for(size_t i = 0; i < size; ++i)
++		{
++			hash ^= bytes[i];
++			hash *= 1099511628211ull;
++		}
++	};
++	const auto hashString = [&hashBytes](const std::string & value)
++	{
++		const uint64_t size = value.size();
++		hashBytes(&size, sizeof(size));
++		hashBytes(value.data(), value.size());
++	};
++	auto hashNode = [&hashBytes, &hashString](auto && self, const JsonNode & node) -> void
++	{
++		const auto type = static_cast<uint8_t>(node.getType());
++		hashBytes(&type, sizeof(type));
++		switch(node.getType())
++		{
++		case JsonType::DATA_NULL:
++			break;
++		case JsonType::DATA_BOOL:
++		{
++			const uint8_t value = node.Bool() ? 1 : 0;
++			hashBytes(&value, sizeof(value));
++			break;
++		}
++		case JsonType::DATA_FLOAT:
++		{
++			const double value = node.Float();
++			hashBytes(&value, sizeof(value));
++			break;
++		}
++		case JsonType::DATA_INTEGER:
++		{
++			const int64_t value = node.Integer();
++			hashBytes(&value, sizeof(value));
++			break;
++		}
++		case JsonType::DATA_STRING:
++			hashString(node.String());
++			break;
++		case JsonType::DATA_VECTOR:
++		{
++			const uint64_t size = node.Vector().size();
++			hashBytes(&size, sizeof(size));
++			for(const auto & value : node.Vector())
++				self(self, value);
++			break;
++		}
++		case JsonType::DATA_STRUCT:
++		{
++			const uint64_t size = node.Struct().size();
++			hashBytes(&size, sizeof(size));
++			for(const auto & value : node.Struct())
++			{
++				hashString(value.first);
++				self(self, value.second);
++			}
++			break;
++		}
++		}
++	};
++	hashNode(hashNode, *this);
++	return hash;
++}
++
+ std::string JsonNode::toString() const
+ {
+ 	std::ostringstream out;
+diff --git a/lib/json/JsonNode.h b/lib/json/JsonNode.h
+index f267afcee..0032a29c1 100644
+--- a/lib/json/JsonNode.h
++++ b/lib/json/JsonNode.h
+@@ -11,6 +11,8 @@
+ 
+ #include "../filesystem/ResourcePath.h"
+ 
++#include <cstdint>
++
+ VCMI_LIB_NAMESPACE_BEGIN
+ 
+ class JsonNode;
+@@ -151,6 +153,7 @@ public:
+ 	std::string toCompactString() const;
+ 	std::string toString() const;
+ 	std::vector<std::byte> toBytes() const;
++	uint64_t fingerprint() const;
+ 
+ 	template<typename Handler>
+ 	void serialize(Handler & h)
+diff --git a/lib/spells/BattleSpellMechanics.cpp b/lib/spells/BattleSpellMechanics.cpp
+index 308b1437b..d3fd6ce08 100644
+--- a/lib/spells/BattleSpellMechanics.cpp
++++ b/lib/spells/BattleSpellMechanics.cpp
+@@ -274,7 +274,12 @@ bool BattleSpellMechanics::canBeCastAt(const Target & target, Problem & problem)
+ {
+ 	if(!canBeCast(problem))
+ 		return false;
++	return canBeCastAtAfterCanBeCast(target, problem);
++}
++
+ 
++bool BattleSpellMechanics::canBeCastAtAfterCanBeCast(const Target & target, Problem & problem) const
++{
+ 	Target spellTarget = transformSpellTarget(target);
+ 
+ 	const battle::Unit * mainTarget = nullptr;
+diff --git a/lib/spells/BattleSpellMechanics.h b/lib/spells/BattleSpellMechanics.h
+index ef72cde26..6b37ec417 100644
+--- a/lib/spells/BattleSpellMechanics.h
++++ b/lib/spells/BattleSpellMechanics.h
+@@ -43,6 +43,8 @@ public:
+ 	/// Returns false if spell can not be cast at specified target
+ 	bool canBeCastAt(const Target & target) const override;
+ 	bool canBeCastAt(const Target & target, Problem & problem) const override;
++	/// Checks a target after canBeCast(problem) has already succeeded.
++	bool canBeCastAtAfterCanBeCast(const Target & target, Problem & problem) const;
+ 
+ 	// TODO: ??? (what's the difference compared to applyEffects?)
+ 	void cast(ServerCallback * server, const Target & target) override final;
+diff --git a/scripting/lua/LuaScriptingContext.cpp b/scripting/lua/LuaScriptingContext.cpp
+index cd111dd0b..aef2fddb7 100644
+--- a/scripting/lua/LuaScriptingContext.cpp
++++ b/scripting/lua/LuaScriptingContext.cpp
+@@ -18,6 +18,12 @@
+ 
+ #include "LuaStack.h"
+ 
++#include <set>
++#include <map>
++#include <cmath>
++#include <limits>
++#include <cstdint>
++
+ #include "api/Registry.h"
+ 
+ #include "../../lib/callback/IGameInfoCallback.h"
+@@ -33,12 +39,692 @@ namespace scripting
+ 
+ const std::string LuaContext::STATE_FIELD = "DATA";
+ 
++static const std::string SNAPSHOT_MARKER = "__VCMI_GYM_SNAPSHOT";
++static const std::string SNAPSHOT_DATA = "data";
++static const std::string SNAPSHOT_GLOBALS = "globals";
++static const std::string SNAPSHOT_REMOVED_GLOBALS = "removedGlobals";
++static const std::string SNAPSHOT_TABLE_GRAPH = "tableGraph";
++static const std::string SNAPSHOT_TABLE_REF = "__VCMI_GYM_TABLE_REF";
++static const std::string SNAPSHOT_FUNCTION_REF = "__VCMI_GYM_FUNCTION_REF";
++static const std::string SNAPSHOT_NIL_VALUE = "__VCMI_GYM_NIL";
++static char SNAPSHOT_DIRTY_REGISTRY_KEY;
++static char SNAPSHOT_REVISION_REGISTRY_KEY;
++
++static JsonNode snapshotNilValue()
++{
++	JsonNode value;
++	value[SNAPSHOT_NIL_VALUE].Bool() = true;
++	return value;
++}
++
++static bool isSnapshotNilValue(const JsonNode & value)
++{
++	return value.isStruct() && value.Struct().size() == 1 && value[SNAPSHOT_NIL_VALUE].isBool()
++		&& value[SNAPSHOT_NIL_VALUE].Bool();
++}
++
++static int snapshotAbsoluteIndex(lua_State * state, int index);
++
++static bool isEventSubscriptionUserdata(lua_State * state, int index)
++{
++	index = snapshotAbsoluteIndex(state, index);
++	if(!lua_getmetatable(state, index))
++		return false;
++	const char * metatableName = api::TypeRegistry::get()->getKey<std::unique_ptr<events::EventSubscription>>();
++	luaL_getmetatable(state, metatableName);
++	const bool matches = lua_istable(state, -1) && lua_rawequal(state, -1, -2);
++	lua_pop(state, 2);
++	return matches;
++}
++
++static int snapshotAbsoluteIndex(lua_State * state, int index)
++{
++	return index > 0 || index <= LUA_REGISTRYINDEX ? index : lua_gettop(state) + index + 1;
++}
++
++static bool inspectSnapshotJsonTree(lua_State * state, int index, std::set<const void *> & visitedTables)
++{
++	index = snapshotAbsoluteIndex(state, index);
++	switch(lua_type(state, index))
++	{
++	case LUA_TBOOLEAN:
++		return true;
++	case LUA_TNUMBER:
++	case LUA_TSTRING:
++		return lua_type(state, index) != LUA_TNUMBER || std::isfinite(lua_tonumber(state, index));
++	case LUA_TTABLE:
++		break;
++	default:
++		return false;
++	}
++
++	const void * tableIdentity = lua_topointer(state, index);
++	if(!visitedTables.insert(tableIdentity).second)
++		return false;
++	bool supported = true;
++	if(lua_getmetatable(state, index))
++	{
++		lua_pop(state, 1);
++		supported = false;
++	}
++
++	bool hasStringKeys = false;
++	bool hasIntegerKeys = false;
++	size_t itemCount = 0;
++	size_t largestIndex = 0;
++	lua_pushnil(state);
++	while(lua_next(state, index) != 0)
++	{
++		const int keyType = lua_type(state, -2);
++		if(keyType == LUA_TSTRING)
++		{
++			if(hasIntegerKeys)
++				supported = false;
++			hasStringKeys = true;
++		}
++		else if(keyType == LUA_TNUMBER)
++		{
++			const double keyValue = lua_tonumber(state, -2);
++			if(hasStringKeys || !std::isfinite(keyValue) || keyValue < 1.0 || std::floor(keyValue) != keyValue
++				|| keyValue >= static_cast<double>(std::numeric_limits<size_t>::max()))
++				supported = false;
++			hasIntegerKeys = true;
++			if(std::isfinite(keyValue) && keyValue >= 1.0 && std::floor(keyValue) == keyValue
++				&& keyValue < static_cast<double>(std::numeric_limits<size_t>::max()))
++				largestIndex = std::max(largestIndex, static_cast<size_t>(keyValue));
++		}
++		else
++			supported = false;
++		if(!inspectSnapshotJsonTree(state, -1, visitedTables))
++			supported = false;
++		++itemCount;
++		lua_pop(state, 1);
++	}
++
++	if(hasIntegerKeys)
++		if(largestIndex != itemCount)
++			supported = false;
++	return supported;
++}
++
++static bool inspectSnapshotTableGraph(lua_State * state, int index, std::set<const void *> & visited,
++	std::set<const void *> & identities, const void * globalEnvironment,
++	const std::set<const void *> * supportedFunctions = nullptr)
++{
++	index = snapshotAbsoluteIndex(state, index);
++	switch(lua_type(state, index))
++	{
++	case LUA_TBOOLEAN:
++	case LUA_TSTRING:
++		return true;
++	case LUA_TNUMBER:
++		return std::isfinite(lua_tonumber(state, index));
++	case LUA_TTABLE:
++		break;
++	case LUA_TFUNCTION:
++		return supportedFunctions && supportedFunctions->count(lua_topointer(state, index)) != 0;
++	default:
++		return false;
++	}
++
++	const void * identity = lua_topointer(state, index);
++	if(identity == globalEnvironment)
++		return true;
++	identities.insert(identity);
++	if(!visited.insert(identity).second)
++		return true;
++
++	bool supported = true;
++	if(lua_getmetatable(state, index))
++	{
++		if(lua_type(state, -1) == LUA_TTABLE
++			&& !inspectSnapshotTableGraph(state, -1, visited, identities, globalEnvironment, supportedFunctions))
++			supported = false;
++		lua_pop(state, 1);
++	}
++
++	lua_pushnil(state);
++	while(lua_next(state, index) != 0)
++	{
++		const int keyType = lua_type(state, -2);
++		if(keyType == LUA_TTABLE)
++		{
++			if(!inspectSnapshotTableGraph(state, -2, visited, identities, globalEnvironment, supportedFunctions))
++				supported = false;
++			supported = false; // Table-valued keys are not represented in the portable graph format.
++		}
++		else if(keyType == LUA_TSTRING || keyType == LUA_TBOOLEAN)
++		{
++			// These primitive key types have a portable representation.
++		}
++		else if(keyType == LUA_TNUMBER && std::isfinite(lua_tonumber(state, -2)))
++		{
++			// Finite numeric keys have a portable representation.
++		}
++		else
++			supported = false;
++
++		if(!inspectSnapshotTableGraph(state, -1, visited, identities, globalEnvironment, supportedFunctions))
++			supported = false;
++		lua_pop(state, 1);
++	}
++	return supported;
++}
++
++static void appendSnapshotFingerprintBlob(std::string & output, const void * data, size_t size)
++{
++	const uint64_t length = static_cast<uint64_t>(size);
++	output.append(reinterpret_cast<const char *>(&length), sizeof(length));
++	if(size != 0)
++		output.append(static_cast<const char *>(data), size);
++}
++
++static void appendSnapshotFingerprintPointer(std::string & output, const void * pointer)
++{
++	appendSnapshotFingerprintBlob(output, &pointer, sizeof(pointer));
++}
++
++static void appendSnapshotFingerprintString(std::string & output, const std::string & value)
++{
++	appendSnapshotFingerprintBlob(output, value.data(), value.size());
++}
++
++struct LuaSnapshotFingerprint
++{
++	explicit LuaSnapshotFingerprint(lua_State * state_): state(state_)
++	{
++		lua_pushvalue(state, LUA_GLOBALSINDEX);
++		globalEnvironment = lua_topointer(state, -1);
++		lua_pop(state, 1);
++	}
++
++	void appendValue(int index)
++	{
++		index = snapshotAbsoluteIndex(state, index);
++		const int type = lua_type(state, index);
++		output.push_back(static_cast<char>(type));
++		switch(type)
++		{
++		case LUA_TNIL:
++			return;
++		case LUA_TBOOLEAN:
++			output.push_back(lua_toboolean(state, index) ? 1 : 0);
++			return;
++		case LUA_TNUMBER:
++		{
++			const lua_Number number = lua_tonumber(state, index);
++			output.append(reinterpret_cast<const char *>(&number), sizeof(number));
++			return;
++		}
++		case LUA_TSTRING:
++		{
++			size_t length = 0;
++			const char * value = lua_tolstring(state, index, &length);
++			appendSnapshotFingerprintBlob(output, value, length);
++			return;
++		}
++		case LUA_TTABLE:
++			appendTable(index);
++			return;
++		case LUA_TFUNCTION:
++			appendFunction(index);
++			return;
++		case LUA_TUSERDATA:
++		case LUA_TLIGHTUSERDATA:
++		case LUA_TTHREAD:
++			supported = false;
++			appendSnapshotFingerprintPointer(output, lua_topointer(state, index));
++			return;
++		default:
++			supported = false;
++			return;
++		}
++	}
++
++	void appendTable(int index)
++	{
++		index = snapshotAbsoluteIndex(state, index);
++		output.push_back('{');
++		const void * identity = lua_topointer(state, index);
++		appendSnapshotFingerprintPointer(output, identity);
++		if(identity == globalEnvironment || !expandedTables.insert(identity).second)
++		{
++			output.push_back('r');
++			output.push_back('}');
++			return;
++		}
++
++		uint64_t entryCount = 0;
++		lua_pushnil(state);
++		while(lua_next(state, index) != 0)
++		{
++			appendValue(-2);
++			appendValue(-1);
++			++entryCount;
++			lua_pop(state, 1);
++		}
++		output.append(reinterpret_cast<const char *>(&entryCount), sizeof(entryCount));
++		output.push_back('m');
++		if(lua_getmetatable(state, index))
++		{
++			appendValue(-1);
++			lua_pop(state, 1);
++		}
++		else
++			output.push_back('n');
++		output.push_back('}');
++	}
++
++	void appendFunction(int index)
++	{
++		index = snapshotAbsoluteIndex(state, index);
++		const void * identity = lua_topointer(state, index);
++		appendSnapshotFingerprintPointer(output, identity);
++		if(lua_iscfunction(state, index))
++		{
++			output.push_back('e');
++			return; // VCMI recreates native API closures, including their LuaContext userdata upvalues.
++		}
++		if(!expandedFunctions.insert(identity).second)
++		{
++			output.push_back('r');
++			output.push_back('e');
++			return;
++		}
++
++		for(int upvalueIndex = 1;; ++upvalueIndex)
++		{
++			const char * name = lua_getupvalue(state, index, upvalueIndex);
++			if(!name)
++				break;
++			appendSnapshotFingerprintString(output, name);
++			if(lua_type(state, -1) == LUA_TTABLE && lua_topointer(state, -1) == globalEnvironment)
++				appendSnapshotFingerprintPointer(output, globalEnvironment);
++			else
++				appendValue(-1);
++			lua_pop(state, 1);
++		}
++		lua_getfenv(state, index);
++		if(lua_type(state, -1) == LUA_TTABLE && lua_topointer(state, -1) == globalEnvironment)
++			appendSnapshotFingerprintPointer(output, globalEnvironment);
++		else
++			appendValue(-1);
++		lua_pop(state, 1);
++		output.push_back('e');
++	}
++
++	lua_State * state;
++	const void * globalEnvironment = nullptr;
++	std::string output;
++	std::set<const void *> expandedTables;
++	std::set<const void *> expandedFunctions;
++	bool supported = true;
++};
++
++struct LuaSnapshotGraphBuilder
++{
++	std::map<const void *, size_t> tableIDs;
++	std::map<const void *, JsonNode> functionReferences;
++	std::vector<JsonNode> tables;
++};
++
++struct LuaSnapshotKey
++{
++	int type = LUA_TNIL;
++	bool booleanValue = false;
++	double numberValue = 0;
++	std::string stringValue;
++	int registryReference = LUA_NOREF;
++
++	JsonNode encoded() const
++	{
++		JsonNode value;
++		if(type == LUA_TBOOLEAN)
++			value.Bool() = booleanValue;
++		else if(type == LUA_TNUMBER)
++			value.Float() = numberValue;
++		else
++			value.String() = stringValue;
++		return value;
++	}
++};
++
++static bool snapshotKeyLess(const LuaSnapshotKey & lhs, const LuaSnapshotKey & rhs)
++{
++	const auto rank = [](int type)
++	{
++		if(type == LUA_TBOOLEAN)
++			return 0;
++		if(type == LUA_TNUMBER)
++			return 1;
++		return 2;
++	};
++	const int lhsRank = rank(lhs.type);
++	const int rhsRank = rank(rhs.type);
++	if(lhsRank != rhsRank)
++		return lhsRank < rhsRank;
++	if(lhs.type == LUA_TBOOLEAN)
++		return lhs.booleanValue < rhs.booleanValue;
++	if(lhs.type == LUA_TNUMBER)
++		return lhs.numberValue < rhs.numberValue;
++	return lhs.stringValue < rhs.stringValue;
++}
++
++template<typename Callback>
++static void visitSnapshotTableFunctions(lua_State * state, int index, std::vector<JsonNode> & path,
++	std::set<const void *> & visitedTables, Callback callback)
++{
++	index = snapshotAbsoluteIndex(state, index);
++	if(lua_type(state, index) != LUA_TTABLE)
++		return;
++	const void * identity = lua_topointer(state, index);
++	if(!visitedTables.insert(identity).second)
++		return;
++	std::vector<LuaSnapshotKey> keys;
++	lua_pushnil(state);
++	while(lua_next(state, index) != 0)
++	{
++		LuaSnapshotKey key;
++		key.type = lua_type(state, -2);
++		if(key.type == LUA_TBOOLEAN)
++			key.booleanValue = lua_toboolean(state, -2) != 0;
++		else if(key.type == LUA_TNUMBER && std::isfinite(lua_tonumber(state, -2)))
++			key.numberValue = lua_tonumber(state, -2);
++		else if(key.type == LUA_TSTRING)
++		{
++			size_t length = 0;
++			const char * text = lua_tolstring(state, -2, &length);
++			key.stringValue.assign(text, length);
++		}
++		else
++		{
++			lua_pop(state, 1);
++			continue;
++		}
++		lua_pushvalue(state, -2);
++		key.registryReference = luaL_ref(state, LUA_REGISTRYINDEX);
++		keys.emplace_back(std::move(key));
++		lua_pop(state, 1);
++	}
++	std::sort(keys.begin(), keys.end(), snapshotKeyLess);
++	for(const auto & key : keys)
++	{
++		lua_rawgeti(state, LUA_REGISTRYINDEX, key.registryReference);
++		lua_rawget(state, index);
++		path.emplace_back(key.encoded());
++		if(lua_type(state, -1) == LUA_TFUNCTION)
++			callback(snapshotAbsoluteIndex(state, -1), path);
++		else if(lua_type(state, -1) == LUA_TTABLE)
++			visitSnapshotTableFunctions(state, -1, path, visitedTables, callback);
++		path.pop_back();
++		lua_pop(state, 1);
++	}
++	for(const auto & key : keys)
++		luaL_unref(state, LUA_REGISTRYINDEX, key.registryReference);
++}
++
++static std::string snapshotFunctionAnchorKey(const std::string & globalName, const JsonNode & path)
++{
++	std::string result = globalName;
++	result.push_back('\0');
++	result += path.toCompactString();
++	return result;
++}
++
++static JsonNode snapshotFunctionReference(const std::string & globalName, const JsonNode & path)
++{
++	JsonNode reference;
++	reference[SNAPSHOT_FUNCTION_REF]["global"].String() = globalName;
++	reference[SNAPSHOT_FUNCTION_REF]["path"] = path;
++	return reference;
++}
++
++static bool snapshotFunctionReferenceDescriptor(const JsonNode & value, std::string & globalName, JsonNode & path)
++{
++	if(!value.isStruct() || value.Struct().size() != 1 || !value[SNAPSHOT_FUNCTION_REF].isStruct())
++		return false;
++	const JsonNode & descriptor = value[SNAPSHOT_FUNCTION_REF];
++	if(!descriptor["global"].isString() || !descriptor["path"].isVector())
++		return false;
++	for(const auto & key : descriptor["path"].Vector())
++		if(!key.isString() && !key.isBool() && !(key.isNumber() && std::isfinite(key.Float())))
++			return false;
++	globalName = descriptor["global"].String();
++	path = descriptor["path"];
++	return true;
++}
++
++static void pushSnapshotPathKey(lua_State * state, const JsonNode & key)
++{
++	if(key.isString())
++		lua_pushlstring(state, key.String().data(), key.String().size());
++	else if(key.isBool())
++		lua_pushboolean(state, key.Bool());
++	else
++		lua_pushnumber(state, key.Float());
++}
++
++static bool pushSnapshotFunctionAtPath(lua_State * state, const std::string & globalName, const JsonNode & path)
++{
++	const int stackBase = lua_gettop(state);
++	lua_getglobal(state, globalName.c_str());
++	for(const auto & key : path.Vector())
++	{
++		if(!lua_istable(state, -1))
++		{
++			lua_settop(state, stackBase);
++			return false;
++		}
++		pushSnapshotPathKey(state, key);
++		lua_rawget(state, -2);
++		lua_remove(state, -2);
++	}
++	if(!lua_isfunction(state, -1))
++	{
++		lua_settop(state, stackBase);
++		return false;
++	}
++	return true;
++}
++
++static JsonNode snapshotTableReference(size_t tableID)
++{
++	JsonNode reference;
++	reference[SNAPSHOT_TABLE_REF].Integer() = static_cast<si64>(tableID);
++	return reference;
++}
++
++static bool serializeSnapshotGraphValue(lua_State * state, int index, JsonNode & serialized, LuaSnapshotGraphBuilder & graph)
++{
++	index = snapshotAbsoluteIndex(state, index);
++	switch(lua_type(state, index))
++	{
++	case LUA_TBOOLEAN:
++		serialized.Bool() = lua_toboolean(state, index) != 0;
++		return true;
++	case LUA_TNUMBER:
++	{
++		const double number = lua_tonumber(state, index);
++		if(!std::isfinite(number))
++			return false;
++		serialized.Float() = number;
++		return true;
++	}
++	case LUA_TSTRING:
++	{
++		size_t length = 0;
++		const char * stringValue = lua_tolstring(state, index, &length);
++		serialized.String() = std::string(stringValue, length);
++		return true;
++	}
++	case LUA_TFUNCTION:
++	{
++		auto reference = graph.functionReferences.find(lua_topointer(state, index));
++		if(reference == graph.functionReferences.end())
++			return false;
++		serialized = reference->second;
++		return true;
++	}
++	case LUA_TTABLE:
++		break;
++	default:
++		return false;
++	}
++
++	const void * identity = lua_topointer(state, index);
++	auto existing = graph.tableIDs.find(identity);
++	if(existing != graph.tableIDs.end())
++	{
++		serialized = snapshotTableReference(existing->second);
++		return true;
++	}
++	const size_t tableID = graph.tables.size() + 1;
++	graph.tableIDs.emplace(identity, tableID);
++	graph.tables.emplace_back(); // Reserve the ID before traversing children so cycles can refer back to it.
++	const int tableIndex = index;
++	std::vector<LuaSnapshotKey> keys;
++	lua_pushnil(state);
++	while(lua_next(state, tableIndex) != 0)
++	{
++		LuaSnapshotKey key;
++		key.type = lua_type(state, -2);
++		if(key.type == LUA_TBOOLEAN)
++			key.booleanValue = lua_toboolean(state, -2) != 0;
++		else if(key.type == LUA_TNUMBER)
++		{
++			key.numberValue = lua_tonumber(state, -2);
++			if(!std::isfinite(key.numberValue))
++			{
++				lua_pop(state, 2);
++				for(const auto & storedKey : keys)
++					luaL_unref(state, LUA_REGISTRYINDEX, storedKey.registryReference);
++				return false;
++			}
++		}
++		else if(key.type == LUA_TSTRING)
++		{
++			size_t length = 0;
++			const char * keyData = lua_tolstring(state, -2, &length);
++			key.stringValue.assign(keyData, length);
++		}
++		else
++		{
++			lua_pop(state, 2);
++			for(const auto & storedKey : keys)
++				luaL_unref(state, LUA_REGISTRYINDEX, storedKey.registryReference);
++			return false;
++		}
++		lua_pushvalue(state, -2);
++		key.registryReference = luaL_ref(state, LUA_REGISTRYINDEX);
++		keys.emplace_back(std::move(key));
++		lua_pop(state, 1);
++	}
++	std::sort(keys.begin(), keys.end(), snapshotKeyLess);
++
++	JsonNode tableRecord;
++	tableRecord["entries"].Vector();
++	for(const auto & key : keys)
++	{
++		lua_rawgeti(state, LUA_REGISTRYINDEX, key.registryReference);
++		lua_rawget(state, tableIndex);
++		JsonNode encodedValue;
++		if(!serializeSnapshotGraphValue(state, -1, encodedValue, graph))
++		{
++			lua_pop(state, 1);
++			for(const auto & storedKey : keys)
++				luaL_unref(state, LUA_REGISTRYINDEX, storedKey.registryReference);
++			return false;
++		}
++		lua_pop(state, 1);
++		JsonNode entry;
++		entry.Vector().emplace_back(key.encoded());
++		entry.Vector().emplace_back(std::move(encodedValue));
++		tableRecord["entries"].Vector().emplace_back(std::move(entry));
++	}
++	for(const auto & storedKey : keys)
++		luaL_unref(state, LUA_REGISTRYINDEX, storedKey.registryReference);
++	if(lua_getmetatable(state, tableIndex))
++	{
++		JsonNode encodedMetatable;
++		const bool serializable = serializeSnapshotGraphValue(state, -1, encodedMetatable, graph);
++		lua_pop(state, 1);
++		if(!serializable)
++			return false;
++		tableRecord["metatable"] = std::move(encodedMetatable);
++	}
++	graph.tables[tableID - 1] = std::move(tableRecord);
++	serialized = snapshotTableReference(tableID);
++	return true;
++}
++
++static bool snapshotTableReferenceID(const JsonNode & value, size_t tableCount, size_t & tableID)
++{
++	if(!value.isStruct() || value.Struct().size() != 1 || !value[SNAPSHOT_TABLE_REF].isNumber())
++		return false;
++	const JsonNode & encodedNode = value[SNAPSHOT_TABLE_REF];
++	if(encodedNode.getType() != JsonNode::JsonType::DATA_INTEGER)
++		return false;
++	const si64 encodedID = encodedNode.Integer();
++	if(encodedID <= 0 || static_cast<size_t>(encodedID) > tableCount)
++		return false;
++	tableID = static_cast<size_t>(encodedID);
++	return true;
++}
++
++static bool isSnapshotGraphValue(const JsonNode & value, size_t tableCount)
++{
++	if(value.isBool() || value.isString() || (value.isNumber() && std::isfinite(value.Float())))
++		return true;
++	std::string globalName;
++	JsonNode path;
++	if(snapshotFunctionReferenceDescriptor(value, globalName, path))
++		return true;
++	size_t tableID = 0;
++	return snapshotTableReferenceID(value, tableCount, tableID);
++}
++
++static void pushSnapshotGraphValue(lua_State * state, const JsonNode & value, const std::vector<int> & tableReferences,
++	const std::map<std::string, int> & functionReferences)
++{
++	std::string globalName;
++	JsonNode path;
++	if(snapshotFunctionReferenceDescriptor(value, globalName, path))
++	{
++		auto reference = functionReferences.find(snapshotFunctionAnchorKey(globalName, path));
++		if(reference == functionReferences.end())
++			throw std::runtime_error("Lua function anchor is missing while restoring a battle snapshot");
++		lua_rawgeti(state, LUA_REGISTRYINDEX, reference->second);
++		return;
++	}
++	size_t tableID = 0;
++	if(snapshotTableReferenceID(value, tableReferences.size(), tableID))
++	{
++		lua_rawgeti(state, LUA_REGISTRYINDEX, tableReferences[tableID - 1]);
++		return;
++	}
++	if(value.isBool())
++		lua_pushboolean(state, value.Bool());
++	else if(value.isNumber())
++		lua_pushnumber(state, value.Float());
++	else if(value.isString())
++		lua_pushlstring(state, value.String().data(), value.String().size());
++	else
++		lua_pushnil(state);
++}
++
+ LuaContext::LuaContext(const Script * source, const Environment * env_):
+ 	ContextBase(env_->logger()),
+ 	L(luaL_newstate()),
+ 	script(source),
+ 	env(env_)
+ {
++	lua_pushlightuserdata(L, &SNAPSHOT_DIRTY_REGISTRY_KEY);
++	lua_pushlightuserdata(L, &snapshotStateDirty);
++	lua_rawset(L, LUA_REGISTRYINDEX);
++	lua_pushlightuserdata(L, &SNAPSHOT_REVISION_REGISTRY_KEY);
++	lua_pushlightuserdata(L, &snapshotStateRevisionValue);
++	lua_rawset(L, LUA_REGISTRYINDEX);
++
+ 	static const std::vector<luaL_Reg> STD_LIBS =
+ 	{
+ 		{"", luaopen_base},
+@@ -158,6 +844,8 @@ void LuaContext::run(ServerCallback * server, const JsonNode & initialState)
+ 
+ void LuaContext::run(const JsonNode & initialState)
+ {
++	snapshotStateDirty = true;
++	hasCachedSnapshotState = false;
+ 	setGlobal(STATE_FIELD, initialState);
+ 
+ 	int ret = luaL_loadbuffer(L, script->getSource().c_str(), script->getSource().size(), script->getName().c_str());
+@@ -180,6 +868,42 @@ void LuaContext::run(const JsonNode & initialState)
+ 		logger->error("Script '%s' failed to run, error: '%s'", script->getName(), toStringRaw(-1));
+ 		popAll();
+ 	}
++
++	captureInitialGlobalNames();
++}
++
++void LuaContext::runSnapshot(const JsonNode & snapshotState)
++{
++	if(!snapshotState.isStruct() || !snapshotState[SNAPSHOT_MARKER].isBool() || !snapshotState[SNAPSHOT_MARKER].Bool())
++	{
++		run(snapshotState);
++		return;
++	}
++
++	run(snapshotState[SNAPSHOT_DATA]);
++	restoreSnapshotModules(snapshotState["modules"]);
++	restoreSnapshotGlobals(snapshotState[SNAPSHOT_GLOBALS], snapshotState[SNAPSHOT_REMOVED_GLOBALS],
++		snapshotState[SNAPSHOT_TABLE_GRAPH], snapshotState["moduleGraph"], snapshotState["functionUpvalues"]);
++	cachedSnapshotState = snapshotState;
++	snapshotStateDirty = false;
++	hasCachedSnapshotState = true;
++}
++
++void LuaContext::runSnapshot(ServerCallback * server, const JsonNode & snapshotState)
++{
++	if(!snapshotState.isStruct() || !snapshotState[SNAPSHOT_MARKER].isBool() || !snapshotState[SNAPSHOT_MARKER].Bool())
++	{
++		run(server, snapshotState);
++		return;
++	}
++
++	run(server, snapshotState[SNAPSHOT_DATA]);
++	restoreSnapshotModules(snapshotState["modules"]);
++	restoreSnapshotGlobals(snapshotState[SNAPSHOT_GLOBALS], snapshotState[SNAPSHOT_REMOVED_GLOBALS],
++		snapshotState[SNAPSHOT_TABLE_GRAPH], snapshotState["moduleGraph"], snapshotState["functionUpvalues"]);
++	cachedSnapshotState = snapshotState;
++	snapshotStateDirty = false;
++	hasCachedSnapshotState = true;
+ }
+ 
+ int LuaContext::errorRetVoid(const std::string & message)
+@@ -212,6 +936,7 @@ JsonNode LuaContext::callGlobal(const std::string & name, const JsonNode & param
+ 	for(int idx = 0; idx < argc; idx++)
+ 		S.push(parameters.Vector()[idx]);
+ 
++	markSnapshotStateDirty(L);
+ 	if(lua_pcall(L, argc, 1, 0))
+ 	{
+ 		std::string error = lua_tostring(L, -1);
+@@ -299,24 +1024,32 @@ void LuaContext::getGlobal(const std::string & name, JsonNode & value)
+ 
+ void LuaContext::setGlobal(const std::string & name, int value)
+ {
++	snapshotStateDirty = true;
++	++snapshotStateRevisionValue;
+ 	lua_pushinteger(L, static_cast<lua_Integer>(value));
+ 	lua_setglobal(L, name.c_str());
+ }
+ 
+ void LuaContext::setGlobal(const std::string & name, const std::string & value)
+ {
++	snapshotStateDirty = true;
++	++snapshotStateRevisionValue;
+ 	lua_pushlstring(L, value.c_str(), value.size());
+ 	lua_setglobal(L, name.c_str());
+ }
+ 
+ void LuaContext::setGlobal(const std::string & name, double value)
+ {
++	snapshotStateDirty = true;
++	++snapshotStateRevisionValue;
+ 	lua_pushnumber(L, value);
+ 	lua_setglobal(L, name.c_str());
+ }
+ 
+ void LuaContext::setGlobal(const std::string & name, const JsonNode & value)
+ {
++	snapshotStateDirty = true;
++	++snapshotStateRevisionValue;
+ 	LuaStack S(L);
+ 	S.push(value);
+ 	lua_setglobal(L, name.c_str());
+@@ -330,6 +1063,1057 @@ JsonNode LuaContext::saveState()
+ 	return data;
+ }
+ 
++JsonNode LuaContext::saveSnapshotState()
++{
++	if(hasCachedSnapshotState && !snapshotStateDirty)
++		return cachedSnapshotState;
++
++	// DATA uses VCMI's ordinary JsonNode save contract. Validate it before the
++	// legacy recursive pop() walks the table, so cycles or shared nodes fail
++	// cleanly instead of recursing indefinitely or silently changing identity.
++	lua_getglobal(L, STATE_FIELD.c_str());
++	if(lua_type(L, -1) != LUA_TNIL)
++	{
++		std::set<const void *> visitedDataTables;
++		if(!inspectSnapshotJsonTree(L, -1, visitedDataTables))
++		{
++			lua_pop(L, 1);
++			throw std::runtime_error("Lua script '" + script->getName()
++				+ "' DATA cannot be represented by VCMI's JSON save format for a battle snapshot");
++		}
++	}
++	lua_pop(L, 1);
++
++	JsonNode snapshot;
++	getGlobal(STATE_FIELD, snapshot);
++
++	JsonNode removedGlobals;
++	JsonNode tableGraph;
++	JsonNode moduleNames;
++	JsonNode moduleGraph;
++	JsonNode functionUpvalues;
++	JsonNode globals = saveSnapshotGlobals(removedGlobals, tableGraph, moduleNames, moduleGraph, functionUpvalues);
++	JsonNode result;
++	result[SNAPSHOT_MARKER].Bool() = true;
++	result[SNAPSHOT_DATA] = snapshot;
++	result[SNAPSHOT_GLOBALS] = globals;
++	result[SNAPSHOT_REMOVED_GLOBALS] = removedGlobals;
++	result[SNAPSHOT_TABLE_GRAPH] = tableGraph;
++	result["modules"] = moduleNames;
++	result["moduleGraph"] = moduleGraph;
++	result["functionUpvalues"] = functionUpvalues;
++	cachedSnapshotState = std::move(result);
++	snapshotStateDirty = false;
++	hasCachedSnapshotState = true;
++	return cachedSnapshotState;
++}
++
++void LuaContext::markSnapshotStateDirty(lua_State * state)
++{
++	lua_pushlightuserdata(state, &SNAPSHOT_DIRTY_REGISTRY_KEY);
++	lua_rawget(state, LUA_REGISTRYINDEX);
++	auto * dirty = static_cast<bool *>(lua_touserdata(state, -1));
++	if(dirty)
++		*dirty = true;
++	lua_pop(state, 1);
++	lua_pushlightuserdata(state, &SNAPSHOT_REVISION_REGISTRY_KEY);
++	lua_rawget(state, LUA_REGISTRYINDEX);
++	auto * revision = static_cast<uint64_t *>(lua_touserdata(state, -1));
++	if(revision)
++		++*revision;
++	lua_pop(state, 1);
++}
++
++void LuaContext::captureInitialGlobalNames()
++{
++	initialGlobalNames.clear();
++	initialGlobalFunctionIDs.clear();
++	initialGlobalFunctionUpvalues.clear();
++	initialGlobalTableIDs.clear();
++	initialGlobalTableFingerprints.clear();
++	initialGlobalNestedFunctions.clear();
++	initialGlobalOpaqueIDs.clear();
++	moduleFingerprints.clear();
++	unsupportedModuleFingerprints.clear();
++	modules->push();
++	const int moduleTableIndex = lua_gettop(L);
++	lua_pushnil(L);
++	while(lua_next(L, moduleTableIndex) != 0)
++	{
++		if(lua_type(L, -2) == LUA_TSTRING && lua_type(L, -1) == LUA_TTABLE)
++		{
++			size_t nameLength = 0;
++			const char * nameData = lua_tolstring(L, -2, &nameLength);
++			const std::string moduleName(nameData, nameLength);
++			LuaSnapshotFingerprint fingerprint(L);
++			fingerprint.appendValue(-1);
++			moduleFingerprints[moduleName] = std::move(fingerprint.output);
++			if(!fingerprint.supported)
++				unsupportedModuleFingerprints.insert(moduleName);
++		}
++		lua_pop(L, 1);
++	}
++	lua_pop(L, 1);
++	// Use Lua's actual global environment. Scripts may replace the `_G` name.
++	lua_pushvalue(L, LUA_GLOBALSINDEX);
++	const int globalsIndex = lua_gettop(L);
++	lua_pushnil(L);
++	while(lua_next(L, globalsIndex) != 0)
++	{
++		if(lua_type(L, -2) == LUA_TSTRING)
++		{
++			size_t length = 0;
++			const char * name = lua_tolstring(L, -2, &length);
++			std::string globalName(name, length);
++			initialGlobalNames.insert(globalName);
++			if(lua_type(L, -1) == LUA_TFUNCTION)
++			{
++				initialGlobalFunctionIDs[globalName] = lua_topointer(L, -1);
++				if(!lua_iscfunction(L, -1))
++				{
++					auto & upvalues = initialGlobalFunctionUpvalues[globalName];
++					for(int upvalueIndex = 1;; ++upvalueIndex)
++					{
++						const char * upvalueName = lua_getupvalue(L, -1, upvalueIndex);
++						if(!upvalueName)
++							break;
++						SnapshotUpvalueFingerprint entry;
++						entry.name = upvalueName;
++						LuaSnapshotFingerprint upvalueFingerprint(L);
++						upvalueFingerprint.appendValue(-1);
++						entry.output = std::move(upvalueFingerprint.output);
++						upvalues.emplace_back(std::move(entry));
++						lua_pop(L, 1);
++					}
++				}
++			}
++			else if(lua_type(L, -1) == LUA_TTABLE)
++			{
++				initialGlobalTableIDs[globalName] = lua_topointer(L, -1);
++				LuaSnapshotFingerprint fingerprint(L);
++				fingerprint.appendValue(-1);
++				if(fingerprint.supported)
++					initialGlobalTableFingerprints[globalName] = std::move(fingerprint.output);
++				auto & nestedFunctions = initialGlobalNestedFunctions[globalName];
++				std::vector<JsonNode> path;
++				std::set<const void *> visitedTables;
++				visitSnapshotTableFunctions(L, -1, path, visitedTables,
++					[this, &nestedFunctions](int functionIndex, const std::vector<JsonNode> & functionPath)
++					{
++						JsonNode encodedPath;
++						encodedPath.Vector();
++						for(const auto & key : functionPath)
++							encodedPath.Vector().emplace_back(key);
++						SnapshotFunctionBaseline baseline;
++						baseline.identity = lua_topointer(L, functionIndex);
++						if(!lua_iscfunction(L, functionIndex))
++							for(int upvalueIndex = 1;; ++upvalueIndex)
++							{
++								const char * upvalueName = lua_getupvalue(L, functionIndex, upvalueIndex);
++								if(!upvalueName)
++									break;
++								SnapshotUpvalueFingerprint entry;
++								entry.name = upvalueName;
++								LuaSnapshotFingerprint upvalueFingerprint(L);
++								upvalueFingerprint.appendValue(-1);
++								entry.output = std::move(upvalueFingerprint.output);
++								baseline.upvalues.emplace_back(std::move(entry));
++								lua_pop(L, 1);
++							}
++						nestedFunctions[encodedPath.toCompactString()] = std::move(baseline);
++					});
++			}
++			else if(lua_type(L, -1) == LUA_TUSERDATA || lua_type(L, -1) == LUA_TLIGHTUSERDATA
++				|| lua_type(L, -1) == LUA_TTHREAD)
++				initialGlobalOpaqueIDs[globalName] = lua_topointer(L, -1);
++		}
++		lua_pop(L, 1);
++	}
++	lua_pop(L, 1);
++}
++
++JsonNode LuaContext::saveSnapshotGlobals(JsonNode & removedGlobals, JsonNode & tableGraph,
++	JsonNode & moduleNames, JsonNode & moduleGraph, JsonNode & functionUpvalues)
++{
++	JsonNode globals;
++	globals.Struct();
++	moduleNames.Vector();
++	moduleGraph.Struct();
++	struct TableRoot
++	{
++		int registryReference = LUA_NOREF;
++		const void * identity = nullptr;
++		bool supported = false;
++		std::set<const void *> identities;
++	};
++	struct FunctionRoot
++	{
++		int registryReference = LUA_NOREF;
++		std::set<const void *> tableIdentities;
++		std::string globalName;
++		JsonNode path;
++		std::vector<SnapshotUpvalueFingerprint> baselineUpvalues;
++	};
++	std::map<std::string, TableRoot> tableRoots;
++	std::map<std::string, TableRoot> moduleRoots;
++	std::map<std::string, FunctionRoot> functionRoots;
++	const auto releaseRoots = [this, &tableRoots, &moduleRoots, &functionRoots]()
++	{
++		for(const auto & root : tableRoots)
++			luaL_unref(L, LUA_REGISTRYINDEX, root.second.registryReference);
++		for(const auto & root : moduleRoots)
++			luaL_unref(L, LUA_REGISTRYINDEX, root.second.registryReference);
++		for(const auto & root : functionRoots)
++			if(root.second.registryReference != LUA_NOREF)
++				luaL_unref(L, LUA_REGISTRYINDEX, root.second.registryReference);
++		tableRoots.clear();
++		moduleRoots.clear();
++		functionRoots.clear();
++	};
++	lua_pushvalue(L, LUA_GLOBALSINDEX);
++	const void * globalEnvironment = lua_topointer(L, -1);
++	lua_pop(L, 1);
++	modules->push();
++	const int modulesIndex = lua_gettop(L);
++	lua_pushnil(L);
++	while(lua_next(L, modulesIndex) != 0)
++	{
++		if(lua_type(L, -2) != LUA_TSTRING || lua_type(L, -1) != LUA_TTABLE)
++		{
++			lua_pop(L, 3);
++			releaseRoots();
++			throw std::runtime_error("Lua require() cache contains an entry that cannot be restored from a battle snapshot");
++		}
++		size_t nameLength = 0;
++		const char * nameData = lua_tolstring(L, -2, &nameLength);
++		const std::string name(nameData, nameLength);
++		TableRoot root;
++		std::set<const void *> visited;
++		root.identity = lua_topointer(L, -1);
++		root.supported = inspectSnapshotTableGraph(L, -1, visited, root.identities, globalEnvironment);
++		lua_pushvalue(L, -1);
++		root.registryReference = luaL_ref(L, LUA_REGISTRYINDEX);
++		moduleRoots.emplace(name, std::move(root));
++		lua_pop(L, 1);
++	}
++	lua_pop(L, 1);
++	std::set<std::string> emittedModuleNames;
++	for(const auto & name : moduleLoadOrder)
++		if(moduleRoots.count(name) != 0 && emittedModuleNames.insert(name).second)
++			moduleNames.Vector().emplace_back(name);
++	for(const auto & module : moduleRoots)
++	{
++		if(emittedModuleNames.insert(module.first).second)
++			moduleNames.Vector().emplace_back(module.first);
++		if(module.second.supported)
++			continue;
++		const auto initialFingerprint = moduleFingerprints.find(module.first);
++		if(initialFingerprint == moduleFingerprints.end() || unsupportedModuleFingerprints.count(module.first) != 0)
++		{
++			releaseRoots();
++			throw std::runtime_error("Lua module '" + module.first
++				+ "' contains state that the battle snapshot format cannot preserve");
++		}
++		lua_rawgeti(L, LUA_REGISTRYINDEX, module.second.registryReference);
++		LuaSnapshotFingerprint fingerprint(L);
++		fingerprint.appendValue(-1);
++		lua_pop(L, 1);
++		if(!fingerprint.supported || fingerprint.output != initialFingerprint->second)
++		{
++			releaseRoots();
++			throw std::runtime_error("Lua module '" + module.first
++				+ "' changed unsupported state that cannot be restored from a battle snapshot");
++		}
++	}
++	std::string changedFunctionName;
++	bool hasChangedFunction = false;
++	lua_pushvalue(L, LUA_GLOBALSINDEX);
++	const int globalsIndex = lua_gettop(L);
++	lua_pushnil(L);
++	while(lua_next(L, globalsIndex) != 0)
++	{
++		if(lua_type(L, -2) == LUA_TSTRING)
++		{
++			size_t length = 0;
++			const char * nameData = lua_tolstring(L, -2, &length);
++			const std::string name(nameData, length);
++			if(name == "_G" || name == STATE_FIELD || name == SNAPSHOT_MARKER || name == SNAPSHOT_DATA
++				|| name == SNAPSHOT_GLOBALS || name == SNAPSHOT_REMOVED_GLOBALS || name == SNAPSHOT_TABLE_GRAPH)
++			{
++				lua_pop(L, 1);
++				continue;
++			}
++			const int valueType = lua_type(L, -1);
++			switch(valueType)
++			{
++			case LUA_TBOOLEAN:
++			{
++				JsonNode value;
++				value.Bool() = lua_toboolean(L, -1) != 0;
++				globals[name] = value;
++				break;
++			}
++			case LUA_TNUMBER:
++			{
++				JsonNode value;
++				value.Float() = lua_tonumber(L, -1);
++				if(std::isfinite(value.Float()))
++					globals[name] = value;
++				else
++				{
++					lua_pop(L, 3);
++					releaseRoots();
++					throw std::runtime_error("Lua global '" + name
++						+ "' contains a non-finite number that cannot be restored from a battle snapshot");
++				}
++				break;
++			}
++			case LUA_TSTRING:
++			{
++				JsonNode value;
++				size_t valueLength = 0;
++				const char * stringValue = lua_tolstring(L, -1, &valueLength);
++				value.String() = std::string(stringValue, valueLength);
++				globals[name] = value;
++				break;
++			}
++			case LUA_TTABLE:
++			{
++				TableRoot root;
++				std::set<const void *> visited;
++				root.identity = lua_topointer(L, -1);
++				root.supported = inspectSnapshotTableGraph(L, -1, visited, root.identities, globalEnvironment);
++				lua_pushvalue(L, -1);
++				root.registryReference = luaL_ref(L, LUA_REGISTRYINDEX);
++				tableRoots.emplace(name, std::move(root));
++				break;
++			}
++			case LUA_TFUNCTION:
++			{
++				auto initialFunction = initialGlobalFunctionIDs.find(name);
++				if(initialFunction == initialGlobalFunctionIDs.end() || initialFunction->second != lua_topointer(L, -1))
++				{
++					hasChangedFunction = true;
++					changedFunctionName = name;
++				}
++				else if(!lua_iscfunction(L, -1))
++				{
++					auto initialUpvalues = initialGlobalFunctionUpvalues.find(name);
++					bool changedClosureState = initialUpvalues == initialGlobalFunctionUpvalues.end();
++					bool hasChangedUpvalue = false;
++					const int functionIndex = lua_gettop(L);
++					lua_getfenv(L, functionIndex);
++					if(lua_type(L, -1) != LUA_TTABLE || lua_topointer(L, -1) != globalEnvironment)
++						changedClosureState = true;
++					lua_pop(L, 1);
++					int upvalueIndex = 1;
++					for(;; ++upvalueIndex)
++					{
++						const char * upvalueName = lua_getupvalue(L, functionIndex, upvalueIndex);
++						if(!upvalueName)
++							break;
++						if(initialUpvalues == initialGlobalFunctionUpvalues.end()
++							|| static_cast<size_t>(upvalueIndex) > initialUpvalues->second.size()
++							|| initialUpvalues->second[upvalueIndex - 1].name != upvalueName)
++							changedClosureState = true;
++						else
++						{
++							LuaSnapshotFingerprint fingerprint(L);
++							fingerprint.appendValue(-1);
++							const bool upvalueChanged = fingerprint.output != initialUpvalues->second[upvalueIndex - 1].output;
++							if(upvalueChanged && !fingerprint.supported)
++								changedClosureState = true;
++							else if(upvalueChanged)
++							{
++								hasChangedUpvalue = true;
++								if(lua_type(L, -1) == LUA_TTABLE)
++								{
++									std::set<const void *> visited;
++									std::set<const void *> identities;
++									if(!inspectSnapshotTableGraph(L, -1, visited, identities, globalEnvironment))
++										changedClosureState = true;
++									JsonNode rootPath;
++									rootPath.Vector();
++									functionRoots[snapshotFunctionAnchorKey(name, rootPath)].tableIdentities.insert(
++										identities.begin(), identities.end());
++								}
++							}
++						}
++						lua_pop(L, 1);
++					}
++					if(initialUpvalues != initialGlobalFunctionUpvalues.end()
++						&& static_cast<size_t>(upvalueIndex - 1) != initialUpvalues->second.size())
++						changedClosureState = true;
++					if(changedClosureState)
++					{
++						hasChangedFunction = true;
++						changedFunctionName = name + " (unsupported closure state)";
++					}
++					else if(hasChangedUpvalue)
++					{
++						JsonNode path;
++						path.Vector();
++						FunctionRoot & root = functionRoots[snapshotFunctionAnchorKey(name, path)];
++						root.globalName = name;
++						root.path = path;
++						root.baselineUpvalues = initialUpvalues->second;
++						lua_pushvalue(L, functionIndex);
++						root.registryReference = luaL_ref(L, LUA_REGISTRYINDEX);
++					}
++				}
++				break;
++			}
++			case LUA_TUSERDATA:
++			case LUA_TLIGHTUSERDATA:
++			case LUA_TTHREAD:
++			{
++				auto initialOpaque = initialGlobalOpaqueIDs.find(name);
++				const bool engineProxy = name == "GAME" || name == "BATTLE" || name == "EVENT_BUS"
++					|| name == "SERVICES" || name == "SERVER";
++				const bool unchangedInitialOpaque = initialOpaque != initialGlobalOpaqueIDs.end()
++					&& initialOpaque->second == lua_topointer(L, -1);
++				const bool reconstructableEventSubscription = lua_type(L, -1) == LUA_TUSERDATA
++					&& unchangedInitialOpaque && isEventSubscriptionUserdata(L, -1);
++				if(lua_type(L, -1) == LUA_TTHREAD
++					|| !(reconstructableEventSubscription || (engineProxy && unchangedInitialOpaque)))
++				{
++					lua_pop(L, 3);
++					releaseRoots();
++					throw std::runtime_error("Lua global '" + name
++						+ "' contains a value that cannot be restored from a battle snapshot");
++				}
++				break;
++			}
++			default:
++				break;
++			}
++		}
++		lua_pop(L, 1);
++	}
++	lua_pop(L, 1);
++	if(hasChangedFunction)
++	{
++		releaseRoots();
++		throw std::runtime_error("Lua global function '" + changedFunctionName
++			+ "' changed after script initialization and cannot be restored from a battle snapshot");
++	}
++
++	// DATA remains in VCMI's established JsonNode format. A global that shares
++	// one of its table nodes would lose that alias when contexts are rebuilt.
++	std::set<const void *> dataIdentities;
++	std::set<const void *> visitedData;
++	lua_getglobal(L, STATE_FIELD.c_str());
++	const bool dataIsTable = lua_type(L, -1) == LUA_TTABLE;
++	if(dataIsTable)
++		inspectSnapshotTableGraph(L, -1, visitedData, dataIdentities, globalEnvironment);
++	lua_pop(L, 1);
++
++	std::map<const void *, JsonNode> functionAnchors;
++	std::set<const void *> supportedFunctions;
++	JsonNode emptyPath;
++	emptyPath.Vector();
++	for(const auto & function : initialGlobalFunctionIDs)
++	{
++		lua_getglobal(L, function.first.c_str());
++		if(lua_isfunction(L, -1) && lua_topointer(L, -1) == function.second)
++		{
++			functionAnchors.emplace(function.second, snapshotFunctionReference(function.first, emptyPath));
++			supportedFunctions.insert(function.second);
++		}
++		lua_pop(L, 1);
++	}
++	for(const auto & root : tableRoots)
++	{
++		auto initialNested = initialGlobalNestedFunctions.find(root.first);
++		if(initialNested == initialGlobalNestedFunctions.end())
++			continue;
++		lua_rawgeti(L, LUA_REGISTRYINDEX, root.second.registryReference);
++		std::vector<JsonNode> path;
++		std::set<const void *> visitedTables;
++		visitSnapshotTableFunctions(L, -1, path, visitedTables,
++			[this, &root, &initialNested, &functionAnchors, &supportedFunctions, &functionRoots,
++				&hasChangedFunction, &changedFunctionName, globalEnvironment](int functionIndex,
++				const std::vector<JsonNode> & functionPath)
++			{
++				const void * identity = lua_topointer(L, functionIndex);
++				if(functionAnchors.count(identity) != 0)
++					return;
++				JsonNode encodedPath;
++				encodedPath.Vector();
++				for(const auto & key : functionPath)
++					encodedPath.Vector().emplace_back(key);
++				const std::string pathKey = encodedPath.toCompactString();
++				auto baseline = initialNested->second.find(pathKey);
++				if(baseline == initialNested->second.end() || baseline->second.identity != identity)
++					return;
++				functionAnchors.emplace(identity, snapshotFunctionReference(root.first, encodedPath));
++				supportedFunctions.insert(identity);
++				if(lua_iscfunction(L, functionIndex))
++					return;
++				bool changedClosureState = false;
++				bool hasChangedUpvalue = false;
++				lua_getfenv(L, functionIndex);
++				lua_pushvalue(L, LUA_GLOBALSINDEX);
++				const bool usesGlobalEnvironment = lua_type(L, -2) == LUA_TTABLE
++					&& lua_topointer(L, -2) == lua_topointer(L, -1);
++				lua_pop(L, 2);
++				changedClosureState = !usesGlobalEnvironment;
++				int upvalueIndex = 1;
++				for(;; ++upvalueIndex)
++				{
++					const char * upvalueName = lua_getupvalue(L, functionIndex, upvalueIndex);
++					if(!upvalueName)
++						break;
++					if(static_cast<size_t>(upvalueIndex) > baseline->second.upvalues.size()
++						|| baseline->second.upvalues[upvalueIndex - 1].name != upvalueName)
++						changedClosureState = true;
++					else
++					{
++						LuaSnapshotFingerprint fingerprint(L);
++						fingerprint.appendValue(-1);
++						const bool upvalueChanged = fingerprint.output != baseline->second.upvalues[upvalueIndex - 1].output;
++						if(upvalueChanged && !fingerprint.supported)
++							changedClosureState = true;
++						else if(upvalueChanged)
++						{
++							hasChangedUpvalue = true;
++							if(lua_type(L, -1) == LUA_TTABLE)
++							{
++								std::set<const void *> visited;
++								std::set<const void *> identities;
++								if(!inspectSnapshotTableGraph(L, -1, visited, identities, globalEnvironment, &supportedFunctions))
++									changedClosureState = true;
++								functionRoots[snapshotFunctionAnchorKey(root.first, encodedPath)].tableIdentities.insert(
++									identities.begin(), identities.end());
++							}
++						}
++					}
++					lua_pop(L, 1);
++				}
++				if(static_cast<size_t>(upvalueIndex - 1) != baseline->second.upvalues.size())
++					changedClosureState = true;
++				if(changedClosureState)
++				{
++					hasChangedFunction = true;
++					changedFunctionName = root.first + " (unsupported nested closure state)";
++					return;
++				}
++				if(hasChangedUpvalue)
++				{
++					FunctionRoot & functionRoot = functionRoots[snapshotFunctionAnchorKey(root.first, encodedPath)];
++					functionRoot.globalName = root.first;
++					functionRoot.path = encodedPath;
++					functionRoot.baselineUpvalues = baseline->second.upvalues;
++					lua_pushvalue(L, functionIndex);
++					functionRoot.registryReference = luaL_ref(L, LUA_REGISTRYINDEX);
++				}
++			});
++		lua_pop(L, 1);
++	}
++	if(hasChangedFunction)
++	{
++		releaseRoots();
++		throw std::runtime_error("Lua closure '" + changedFunctionName
++			+ "' changed state that cannot be restored from a battle snapshot");
++	}
++	for(auto & root : tableRoots)
++	{
++		std::set<const void *> visited;
++		std::set<const void *> identities;
++		lua_rawgeti(L, LUA_REGISTRYINDEX, root.second.registryReference);
++		const bool supported = inspectSnapshotTableGraph(L, -1, visited, identities, globalEnvironment, &supportedFunctions);
++		lua_pop(L, 1);
++		// Keep the original identity set, but replace the preliminary result that
++		// was computed before source-defined function anchors were collected.
++		root.second.supported = supported;
++	}
++
++	std::vector<std::string> rootNames;
++	rootNames.reserve(tableRoots.size() + 1);
++	for(const auto & root : tableRoots)
++		rootNames.push_back(root.first);
++	const size_t dataRoot = rootNames.size();
++	if(dataIsTable)
++		rootNames.emplace_back(STATE_FIELD);
++	std::vector<size_t> parents(rootNames.size());
++	for(size_t i = 0; i < parents.size(); ++i)
++		parents[i] = i;
++	const auto findRoot = [&parents](size_t root)
++	{
++		size_t current = root;
++		while(parents[current] != current)
++		{
++			parents[current] = parents[parents[current]];
++			current = parents[current];
++		}
++		return current;
++	};
++	std::map<const void *, size_t> identityOwner;
++	for(size_t i = 0; i < tableRoots.size(); ++i)
++		for(const void * identity : tableRoots.at(rootNames[i]).identities)
++		{
++			auto owner = identityOwner.find(identity);
++			if(owner == identityOwner.end())
++				identityOwner.emplace(identity, i);
++			else
++				parents[findRoot(i)] = findRoot(owner->second);
++		}
++	if(dataIsTable)
++		for(const void * identity : dataIdentities)
++		{
++			auto owner = identityOwner.find(identity);
++			if(owner == identityOwner.end())
++				identityOwner.emplace(identity, dataRoot);
++			else
++				parents[findRoot(dataRoot)] = findRoot(owner->second);
++		}
++	std::set<size_t> unsupportedComponents;
++	for(size_t i = 0; i < tableRoots.size(); ++i)
++		if(!tableRoots.at(rootNames[i]).supported)
++			unsupportedComponents.insert(findRoot(i));
++	if(dataIsTable)
++		unsupportedComponents.insert(findRoot(dataRoot));
++	for(const auto & function : functionRoots)
++		for(const void * identity : function.second.tableIdentities)
++		{
++			bool unsupportedAlias = dataIdentities.count(identity) != 0;
++			for(const auto & module : moduleRoots)
++				if(!module.second.supported)
++					unsupportedAlias = unsupportedAlias || module.second.identities.count(identity) != 0;
++			auto owner = identityOwner.find(identity);
++			if(owner != identityOwner.end() && unsupportedComponents.count(findRoot(owner->second)) != 0)
++				unsupportedAlias = true;
++			if(unsupportedAlias)
++			{
++				releaseRoots();
++				throw std::runtime_error("Lua global function '" + function.second.globalName
++					+ "' shares changed closure tables with unsupported snapshot state");
++			}
++		}
++	for(const auto & module : moduleRoots)
++		if(!module.second.supported)
++			for(const void * identity : module.second.identities)
++			{
++				bool aliasesGlobal = dataIdentities.count(identity) != 0;
++				for(const auto & global : tableRoots)
++					aliasesGlobal = aliasesGlobal || global.second.identities.count(identity) != 0;
++				if(aliasesGlobal)
++				{
++					releaseRoots();
++					throw std::runtime_error("Lua module '" + module.first
++						+ "' shares unsupported table state with a snapshot global");
++				}
++			}
++	for(size_t i = 0; i < tableRoots.size(); ++i)
++	{
++		if(unsupportedComponents.count(findRoot(i)) == 0)
++			continue;
++		auto & root = tableRoots.at(rootNames[i]);
++		const auto initialIdentity = initialGlobalTableIDs.find(rootNames[i]);
++		if(dataIsTable && dataIdentities.count(root.identity) != 0
++			&& initialIdentity != initialGlobalTableIDs.end() && initialIdentity->second == root.identity)
++			continue; // DATA serializes this table, and script initialization recreates its alias.
++		const auto initialFingerprint = initialGlobalTableFingerprints.find(rootNames[i]);
++		bool unchangedInitialTable = initialIdentity != initialGlobalTableIDs.end()
++			&& initialIdentity->second == root.identity && initialFingerprint != initialGlobalTableFingerprints.end();
++		if(unchangedInitialTable)
++		{
++			lua_rawgeti(L, LUA_REGISTRYINDEX, root.registryReference);
++			LuaSnapshotFingerprint fingerprint(L);
++			fingerprint.appendValue(-1);
++			lua_pop(L, 1);
++			unchangedInitialTable = fingerprint.supported && fingerprint.output == initialFingerprint->second;
++		}
++		if(!unchangedInitialTable)
++		{
++			releaseRoots();
++			throw std::runtime_error("Lua global table '" + rootNames[i]
++				+ "' contains state that the battle snapshot format cannot preserve");
++		}
++	}
++
++	LuaSnapshotGraphBuilder graph;
++	graph.functionReferences = functionAnchors;
++	tableGraph["tables"].Vector();
++	for(const auto & module : moduleRoots)
++	{
++		if(!module.second.supported)
++			continue;
++		lua_rawgeti(L, LUA_REGISTRYINDEX, module.second.registryReference);
++		JsonNode encodedRoot;
++		if(!serializeSnapshotGraphValue(L, -1, encodedRoot, graph))
++		{
++			lua_pop(L, 1);
++			releaseRoots();
++			throw std::runtime_error("Validated Lua module graph could not be encoded for a battle snapshot");
++		}
++		lua_pop(L, 1);
++		moduleGraph[module.first] = std::move(encodedRoot);
++	}
++	for(size_t i = 0; i < tableRoots.size(); ++i)
++	{
++		auto & root = tableRoots.at(rootNames[i]);
++		if(unsupportedComponents.count(findRoot(i)) != 0)
++			continue;
++		lua_rawgeti(L, LUA_REGISTRYINDEX, root.registryReference);
++		JsonNode encodedRoot;
++		if(!serializeSnapshotGraphValue(L, -1, encodedRoot, graph))
++		{
++			lua_pop(L, 1);
++			releaseRoots();
++			throw std::runtime_error("Validated Lua table graph could not be encoded for a battle snapshot");
++		}
++		lua_pop(L, 1);
++		globals[rootNames[i]] = std::move(encodedRoot);
++	}
++	functionUpvalues.Struct();
++	for(const auto & function : functionRoots)
++	{
++		lua_rawgeti(L, LUA_REGISTRYINDEX, function.second.registryReference);
++		const int functionIndex = lua_gettop(L);
++		JsonNode encodedUpvalues;
++		encodedUpvalues.Vector();
++		for(int upvalueIndex = 1;; ++upvalueIndex)
++		{
++			const char * upvalueName = lua_getupvalue(L, functionIndex, upvalueIndex);
++			if(!upvalueName)
++				break;
++			LuaSnapshotFingerprint fingerprint(L);
++			fingerprint.appendValue(-1);
++			JsonNode encodedValue;
++			if(fingerprint.output != function.second.baselineUpvalues[upvalueIndex - 1].output)
++			{
++				if(lua_type(L, -1) == LUA_TNIL)
++					encodedValue = snapshotNilValue();
++				else if(!serializeSnapshotGraphValue(L, -1, encodedValue, graph))
++				{
++					lua_pop(L, 2);
++					releaseRoots();
++					throw std::runtime_error("Changed Lua closure upvalue cannot be serialized for a battle snapshot");
++				}
++			}
++			JsonNode encodedEntry;
++			encodedEntry.Vector().emplace_back(std::string(upvalueName));
++			encodedEntry.Vector().emplace_back(std::move(encodedValue));
++			encodedUpvalues.Vector().emplace_back(std::move(encodedEntry));
++			lua_pop(L, 1);
++		}
++		lua_pop(L, 1);
++		JsonNode functionRecord;
++		functionRecord["global"].String() = function.second.globalName;
++		functionRecord["path"] = function.second.path;
++		functionRecord["upvalues"] = std::move(encodedUpvalues);
++		functionUpvalues[function.first] = std::move(functionRecord);
++	}
++	releaseRoots();
++	for(const auto & table : graph.tables)
++		tableGraph["tables"].Vector().emplace_back(table);
++
++	for(const auto & name : initialGlobalNames)
++	{
++		lua_getglobal(L, name.c_str());
++		if(lua_isnil(L, -1))
++			removedGlobals.Vector().emplace_back(name);
++		lua_pop(L, 1);
++	}
++	return globals;
++}
++
++void LuaContext::restoreSnapshotModules(const JsonNode & moduleNames)
++{
++	if(moduleNames.isNull())
++		return; // Legacy snapshot.
++	if(!moduleNames.isVector())
++		throw std::runtime_error("Malformed Lua module list in battle snapshot");
++
++	std::set<std::string> wantedModules;
++	std::vector<std::string> orderedModules;
++	for(const auto & entry : moduleNames.Vector())
++	{
++		if(!entry.isString() || !wantedModules.insert(entry.String()).second)
++			throw std::runtime_error("Malformed Lua module list in battle snapshot");
++		orderedModules.push_back(entry.String());
++	}
++
++	const int stackBase = lua_gettop(L);
++	modules->push();
++	const int moduleTableIndex = lua_gettop(L);
++	lua_pushnil(L);
++	while(lua_next(L, moduleTableIndex) != 0)
++	{
++		bool keep = false;
++		if(lua_type(L, -2) == LUA_TSTRING)
++		{
++			size_t length = 0;
++			const char * name = lua_tolstring(L, -2, &length);
++			keep = wantedModules.count(std::string(name, length)) != 0;
++		}
++		if(!keep)
++		{
++			lua_pushvalue(L, -2);
++			lua_pushnil(L);
++			lua_rawset(L, moduleTableIndex);
++		}
++		lua_pop(L, 1);
++	}
++	lua_pop(L, 1);
++
++	for(const auto & name : orderedModules)
++	{
++		modules->push();
++		lua_pushlstring(L, name.data(), name.size());
++		lua_rawget(L, -2);
++		const bool alreadyLoaded = lua_istable(L, -1);
++		lua_settop(L, stackBase);
++		if(alreadyLoaded)
++			continue;
++
++		lua_getglobal(L, "require");
++		lua_pushlstring(L, name.data(), name.size());
++		if(lua_pcall(L, 1, 1, 0) != 0)
++		{
++			const std::string error = toStringRaw(-1);
++			lua_settop(L, stackBase);
++			throw std::runtime_error("Failed to restore Lua module '" + name + "': " + error);
++		}
++		const bool loadedTable = lua_istable(L, -1);
++		lua_settop(L, stackBase);
++		if(!loadedTable)
++			throw std::runtime_error("Lua module '" + name + "' did not return a table while restoring a battle snapshot");
++	}
++}
++
++void LuaContext::restoreSnapshotGlobals(const JsonNode & globals, const JsonNode & removedGlobals, const JsonNode & tableGraph,
++	const JsonNode & moduleGraph, const JsonNode & functionUpvalues)
++{
++	if(!moduleGraph.isNull() && (!moduleGraph.isStruct() || tableGraph.isNull()))
++		throw std::runtime_error("Malformed Lua module graph in battle snapshot");
++	if(!functionUpvalues.isNull() && (!functionUpvalues.isStruct() || tableGraph.isNull()))
++		throw std::runtime_error("Malformed Lua closure snapshot container (state="
++			+ functionUpvalues.toCompactString() + ", graph=" + tableGraph.toCompactString() + ")");
++	if(tableGraph.isNull())
++	{
++		// Read snapshots produced before the table-graph format as a legacy tree.
++		if(globals.isStruct())
++			for(const auto & entry : globals.Struct())
++				setGlobal(entry.first, entry.second);
++	}
++	else
++	{
++		if(!tableGraph.isStruct() || !tableGraph["tables"].isVector())
++			throw std::runtime_error("Malformed Lua table graph in battle snapshot");
++		if(!globals.isStruct())
++			throw std::runtime_error("Malformed Lua globals in battle snapshot");
++		const auto & tableRecords = tableGraph["tables"].Vector();
++		for(const auto & entry : globals.Struct())
++			if(!isSnapshotGraphValue(entry.second, tableRecords.size()))
++				throw std::runtime_error("Malformed Lua global value in battle snapshot");
++		if(moduleGraph.isStruct())
++			for(const auto & entry : moduleGraph.Struct())
++			{
++				size_t moduleRootID = 0;
++				if(!entry.second.isStruct() || entry.second.Struct().size() != 1
++					|| !snapshotTableReferenceID(entry.second, tableRecords.size(), moduleRootID))
++					throw std::runtime_error("Malformed Lua module graph root in battle snapshot");
++			}
++		if(functionUpvalues.isStruct())
++			for(const auto & function : functionUpvalues.Struct())
++			{
++				if(!function.second.isStruct() || !function.second["global"].isString()
++					|| !function.second["path"].isVector() || !function.second["upvalues"].isVector())
++					throw std::runtime_error("Malformed Lua function upvalue record (" + function.first + "): "
++						+ function.second.toCompactString());
++				const std::string globalName = function.second["global"].String();
++				const JsonNode & path = function.second["path"];
++				for(const auto & key : path.Vector())
++					if(!key.isString() && !key.isBool() && !(key.isNumber() && std::isfinite(key.Float())))
++						throw std::runtime_error("Malformed Lua function anchor path in battle snapshot");
++				if(function.first != snapshotFunctionAnchorKey(globalName, path))
++					throw std::runtime_error("Malformed Lua function anchor key in battle snapshot");
++				if(!pushSnapshotFunctionAtPath(L, globalName, path) || lua_iscfunction(L, -1))
++				{
++					throw std::runtime_error("Lua snapshot function is missing while restoring closure state");
++				}
++				const int functionIndex = lua_gettop(L);
++				size_t index = 0;
++				for(const auto & upvalue : function.second["upvalues"].Vector())
++				{
++					if(!upvalue.isVector() || upvalue.Vector().size() != 2 || !upvalue[0].isString())
++					{
++						lua_pop(L, 1);
++						throw std::runtime_error("Malformed Lua closure upvalue entry in battle snapshot");
++					}
++					const char * currentName = lua_getupvalue(L, functionIndex, static_cast<int>(index + 1));
++					if(!currentName || currentName != upvalue[0].String())
++					{
++						if(currentName)
++							lua_pop(L, 1);
++						lua_pop(L, 1);
++						throw std::runtime_error("Lua closure shape differs from battle snapshot");
++					}
++					lua_pop(L, 1);
++					if(!upvalue[1].isNull() && !isSnapshotNilValue(upvalue[1])
++						&& !isSnapshotGraphValue(upvalue[1], tableRecords.size()))
++					{
++						lua_pop(L, 1);
++						throw std::runtime_error("Malformed Lua closure upvalue value in battle snapshot");
++					}
++					++index;
++				}
++				const char * extraName = lua_getupvalue(L, functionIndex, static_cast<int>(index + 1));
++				if(extraName)
++				{
++					lua_pop(L, 2);
++					throw std::runtime_error("Lua closure shape differs from battle snapshot");
++				}
++				lua_pop(L, 1);
++			}
++		for(const auto & table : tableRecords)
++		{
++			if(!table.isStruct() || !table["entries"].isVector())
++				throw std::runtime_error("Malformed Lua table graph record in battle snapshot");
++			if(table.Struct().count("metatable") != 0)
++			{
++				size_t metatableID = 0;
++				if(!snapshotTableReferenceID(table["metatable"], tableRecords.size(), metatableID))
++					throw std::runtime_error("Malformed Lua table metatable reference in battle snapshot");
++			}
++			for(const auto & entry : table["entries"].Vector())
++			{
++				if(!entry.isVector() || entry.Vector().size() != 2
++					|| (!entry[0].isBool() && !entry[0].isString()
++						&& !(entry[0].isNumber() && std::isfinite(entry[0].Float())))
++					|| !isSnapshotGraphValue(entry[1], tableRecords.size()))
++					throw std::runtime_error("Malformed Lua table graph edge in battle snapshot");
++			}
++		}
++		std::map<std::string, std::pair<std::string, JsonNode>> functionDescriptors;
++		const auto collectFunctionReference = [&functionDescriptors](const JsonNode & value)
++		{
++			std::string globalName;
++			JsonNode path;
++			if(!snapshotFunctionReferenceDescriptor(value, globalName, path))
++				return;
++			functionDescriptors.emplace(snapshotFunctionAnchorKey(globalName, path), std::make_pair(globalName, path));
++		};
++		for(const auto & global : globals.Struct())
++			collectFunctionReference(global.second);
++		if(moduleGraph.isStruct())
++			for(const auto & module : moduleGraph.Struct())
++				collectFunctionReference(module.second);
++		for(const auto & table : tableRecords)
++		{
++			if(table.Struct().count("metatable") != 0)
++				collectFunctionReference(table["metatable"]);
++			for(const auto & entry : table["entries"].Vector())
++				collectFunctionReference(entry[1]);
++		}
++		if(functionUpvalues.isStruct())
++			for(const auto & function : functionUpvalues.Struct())
++			{
++				const JsonNode & functionRecord = function.second;
++				const std::string globalName = functionRecord["global"].String();
++				const JsonNode & path = functionRecord["path"];
++				functionDescriptors.emplace(function.first, std::make_pair(globalName, path));
++				for(const auto & upvalue : functionRecord["upvalues"].Vector())
++					collectFunctionReference(upvalue[1]);
++			}
++		std::map<std::string, int> functionReferences;
++		std::vector<int> functionReferenceRegistryRefs;
++		for(const auto & descriptor : functionDescriptors)
++		{
++			if(!pushSnapshotFunctionAtPath(L, descriptor.second.first, descriptor.second.second))
++			{
++				for(int reference : functionReferenceRegistryRefs)
++					luaL_unref(L, LUA_REGISTRYINDEX, reference);
++				throw std::runtime_error("Lua function anchor cannot be resolved while restoring a battle snapshot");
++			}
++			lua_pushvalue(L, -1);
++			const int reference = luaL_ref(L, LUA_REGISTRYINDEX);
++			lua_pop(L, 1);
++			functionReferenceRegistryRefs.push_back(reference);
++			functionReferences.emplace(descriptor.first, reference);
++		}
++
++		std::vector<int> references;
++		references.reserve(tableRecords.size());
++		for(size_t i = 0; i < tableRecords.size(); ++i)
++		{
++			lua_newtable(L);
++			references.push_back(luaL_ref(L, LUA_REGISTRYINDEX));
++		}
++		for(size_t i = 0; i < tableRecords.size(); ++i)
++		{
++			lua_rawgeti(L, LUA_REGISTRYINDEX, references[i]);
++			const int tableIndex = lua_gettop(L);
++			for(const auto & entry : tableRecords[i]["entries"].Vector())
++			{
++				pushSnapshotGraphValue(L, entry[0], references, functionReferences);
++				pushSnapshotGraphValue(L, entry[1], references, functionReferences);
++				lua_rawset(L, tableIndex);
++			}
++			lua_pop(L, 1);
++		}
++		for(size_t i = 0; i < tableRecords.size(); ++i)
++			if(tableRecords[i].Struct().count("metatable") != 0)
++			{
++				lua_rawgeti(L, LUA_REGISTRYINDEX, references[i]);
++				pushSnapshotGraphValue(L, tableRecords[i]["metatable"], references, functionReferences);
++				lua_setmetatable(L, -2);
++				lua_pop(L, 1);
++			}
++		for(const auto & entry : globals.Struct())
++		{
++			pushSnapshotGraphValue(L, entry.second, references, functionReferences);
++			lua_setglobal(L, entry.first.c_str());
++		}
++		if(moduleGraph.isStruct())
++			for(const auto & entry : moduleGraph.Struct())
++			{
++				modules->push();
++				lua_pushlstring(L, entry.first.data(), entry.first.size());
++				pushSnapshotGraphValue(L, entry.second, references, functionReferences);
++				lua_rawset(L, -3);
++				lua_pop(L, 1);
++			}
++		if(functionUpvalues.isStruct())
++			for(const auto & function : functionUpvalues.Struct())
++			{
++				lua_rawgeti(L, LUA_REGISTRYINDEX, functionReferences.at(function.first));
++				const int functionIndex = lua_gettop(L);
++				for(size_t index = 0; index < function.second["upvalues"].Vector().size(); ++index)
++				{
++					const auto & upvalue = function.second["upvalues"][index];
++					lua_getupvalue(L, functionIndex, static_cast<int>(index + 1));
++					lua_pop(L, 1);
++					if(upvalue[1].isNull())
++						continue;
++					if(isSnapshotNilValue(upvalue[1]))
++						lua_pushnil(L);
++					else
++						pushSnapshotGraphValue(L, upvalue[1], references, functionReferences);
++					lua_setupvalue(L, functionIndex, static_cast<int>(index + 1));
++				}
++				lua_pop(L, 1);
++			}
++		for(int reference : references)
++			luaL_unref(L, LUA_REGISTRYINDEX, reference);
++		for(int reference : functionReferenceRegistryRefs)
++			luaL_unref(L, LUA_REGISTRYINDEX, reference);
++	}
++
++	if(removedGlobals.isVector())
++		for(const auto & entry : removedGlobals.Vector())
++		{
++			if(!entry.isString())
++				continue;
++			LuaStack S(L);
++			S.pushNil();
++			lua_setglobal(L, entry.String().c_str());
++			S.balance();
++		}
++}
++
+ void LuaContext::pop(JsonNode & value)
+ {
+ 	auto type = lua_type(L, -1);
+@@ -562,6 +2346,14 @@ int LuaContext::loadModule()
+ 
+ 	lua_replace(L, 1);//table table
+ 	lua_settop(L, 1);//table
++	LuaSnapshotFingerprint moduleFingerprint(L);
++	moduleFingerprint.appendValue(1);
++	moduleFingerprints[resourceName] = std::move(moduleFingerprint.output);
++	if(moduleFingerprint.supported)
++		unsupportedModuleFingerprints.erase(resourceName);
++	else
++		unsupportedModuleFingerprints.insert(resourceName);
++	moduleLoadOrder.push_back(resourceName);
+ 	return 1;
+ }
+ 
+diff --git a/scripting/lua/LuaScriptingContext.h b/scripting/lua/LuaScriptingContext.h
+index b563f8f1e..f3bfb1e4d 100644
+--- a/scripting/lua/LuaScriptingContext.h
++++ b/scripting/lua/LuaScriptingContext.h
+@@ -13,6 +13,10 @@
+ #include "LuaWrapper.h"
+ #include "LuaReference.h"
+ 
++#include <set>
++#include <map>
++#include <vector>
++
+ #include "../../lib/ScriptHandler.h"
+ #include "../../lib/CScriptingModule.h"
+ 
+@@ -49,6 +53,11 @@ public:
+ 	void setGlobal(const std::string & name, const JsonNode & value) override;
+ 
+ 	JsonNode saveState() override;
++	JsonNode saveSnapshotState() override;
++	static void markSnapshotStateDirty(lua_State * state);
++	uint64_t snapshotStateRevision() const override { return snapshotStateRevisionValue; }
++	void runSnapshot(const JsonNode & snapshotState) override;
++	void runSnapshot(ServerCallback * server, const JsonNode & snapshotState) override;
+ 
+ 	void pop(JsonNode & value);
+ 
+@@ -70,9 +79,40 @@ private:
+ 	std::shared_ptr<LuaReference> scriptClosure;
+ 
+ 	void cleanupGlobals();
++	void captureInitialGlobalNames();
++	JsonNode saveSnapshotGlobals(JsonNode & removedGlobals, JsonNode & tableGraph, JsonNode & moduleNames,
++		JsonNode & moduleGraph, JsonNode & functionUpvalues);
++	void restoreSnapshotModules(const JsonNode & moduleNames);
++	void restoreSnapshotGlobals(const JsonNode & globals, const JsonNode & removedGlobals, const JsonNode & tableGraph,
++		const JsonNode & moduleGraph, const JsonNode & functionUpvalues);
+ 
+ 	void registerCore();
+ 
++	std::set<std::string> initialGlobalNames;
++	std::map<std::string, const void *> initialGlobalFunctionIDs;
++	struct SnapshotUpvalueFingerprint
++	{
++		std::string name;
++		std::string output;
++	};
++	struct SnapshotFunctionBaseline
++	{
++		const void * identity = nullptr;
++		std::vector<SnapshotUpvalueFingerprint> upvalues;
++	};
++	std::map<std::string, std::vector<SnapshotUpvalueFingerprint>> initialGlobalFunctionUpvalues;
++	std::map<std::string, std::map<std::string, SnapshotFunctionBaseline>> initialGlobalNestedFunctions;
++	std::map<std::string, const void *> initialGlobalTableIDs;
++	std::map<std::string, std::string> initialGlobalTableFingerprints;
++	std::map<std::string, const void *> initialGlobalOpaqueIDs;
++	std::map<std::string, std::string> moduleFingerprints;
++	std::set<std::string> unsupportedModuleFingerprints;
++	std::vector<std::string> moduleLoadOrder;
++	JsonNode cachedSnapshotState;
++	bool snapshotStateDirty = true;
++	bool hasCachedSnapshotState = false;
++	uint64_t snapshotStateRevisionValue = 0;
++
+ 	//require global function
+ 	static int require(lua_State * L);
+ 
+diff --git a/scripting/lua/api/events/SubscriptionRegistryProxy.h b/scripting/lua/api/events/SubscriptionRegistryProxy.h
+index b4f34f93d..f775d40c0 100644
+--- a/scripting/lua/api/events/SubscriptionRegistryProxy.h
++++ b/scripting/lua/api/events/SubscriptionRegistryProxy.h
+@@ -17,6 +17,7 @@
+ #include "../../LuaWrapper.h"
+ #include "../../LuaStack.h"
+ #include "../../LuaReference.h"
++#include "../../LuaScriptingContext.h"
+ 
+ VCMI_LIB_NAMESPACE_BEGIN
+ 
+@@ -70,6 +71,7 @@ public:
+ 			callbackRef->push();
+ 			S.push(&event);
+ 
++			LuaContext::markSnapshotStateDirty(L);
+ 			if(lua_pcall(L, 1, 0, 0) != 0)
+ 			{
+ 				std::string msg;
+@@ -110,6 +112,7 @@ public:
+ 			callbackRef->push();
+ 			S.push(const_cast<EventType *>(&event)); //FIXME:
+ 
++			LuaContext::markSnapshotStateDirty(L);
+ 			if(lua_pcall(L, 1, 0, 0) != 0)
+ 			{
+ 				std::string msg;
+diff --git a/server/CGameHandler.cpp b/server/CGameHandler.cpp
+index ca0afc755..834447f51 100644
+--- a/server/CGameHandler.cpp
++++ b/server/CGameHandler.cpp
+@@ -10,6 +10,8 @@
+ #include "StdInc.h"
+ #include "CGameHandler.h"
+ 
++#include <atomic>
++
+ #include "CVCMIServer.h"
+ #include "TurnTimerHandler.h"
+ #include "ServerNetPackVisitors.h"
+@@ -546,6 +548,7 @@ CGameHandler::CGameHandler(IGameServer & server, const std::shared_ptr<CGameStat
+ {
+ 	gs = initialGamestate;
+ 	randomizer = std::make_unique<GameRandomizer>(*gs);
++	reinitScripting();
+ }
+ 
+ CGameHandler::CGameHandler(IGameServer & server)
+@@ -564,15 +567,60 @@ CGameHandler::CGameHandler(IGameServer & server)
+ 	, complainNotEnoughCreatures("Cannot split that stack, not enough creatures!")
+ 	, complainInvalidSlot("Invalid slot accessed!")
+ {
++	static std::atomic<uint64_t> nextBattleSnapshotRuntimeID{1};
++	battleSnapshotRuntimeID = nextBattleSnapshotRuntimeID.fetch_add(1, std::memory_order_relaxed);
+ }
+ 
+-CGameHandler::~CGameHandler() = default;
++CGameHandler::~CGameHandler()
++{
++	// Event subscriptions own Lua registry references. Destroy them while their
++	// Lua contexts are still alive.
++	serverEventBus.reset();
++#if SCRIPTING_ENABLED
++	serverScripts.reset();
++#endif
++}
+ 
+ ServerCallback * CGameHandler::spellcastEnvironment() const
+ {
+ 	return spellEnv.get();
+ }
+ 
++#if SCRIPTING_ENABLED
++void CGameHandler::initializeServerScriptsForBattleGym()
++{
++	services()->scripts()->run(serverScripts);
++}
++
++JsonNode CGameHandler::saveServerScriptStateForBattleSnapshot()
++{
++	return serverScripts->saveSnapshotState();
++}
++
++void CGameHandler::restoreServerScriptStateForBattleSnapshot(const JsonNode & state)
++{
++	restoreServerScriptStateForBattleSnapshot(state, 0);
++}
++
++void CGameHandler::restoreServerScriptStateForBattleSnapshot(const JsonNode & state, uint64_t snapshotEpoch)
++{
++	serverEventBus = std::make_unique<events::EventBus>();
++	auto restoredScripts = std::make_shared<scripting::PoolImpl>(this, spellEnv.get());
++	restoredScripts->restoreSnapshotState(state, snapshotEpoch);
++	serverScripts = std::move(restoredScripts);
++}
++
++uint64_t CGameHandler::serverScriptSnapshotEpoch() const
++{
++	return serverScripts ? serverScripts->snapshotMutationEpoch() : 0;
++}
++
++uint64_t CGameHandler::serverScriptSnapshotFingerprint()
++{
++	return serverScripts ? serverScripts->snapshotStateFingerprint() : 0;
++}
++#endif
++
+ void CGameHandler::reinitScripting()
+ {
+ 	serverEventBus = std::make_unique<events::EventBus>();
+diff --git a/server/CGameHandler.h b/server/CGameHandler.h
+index 877391bbe..6f3daae03 100644
+--- a/server/CGameHandler.h
++++ b/server/CGameHandler.h
+@@ -314,6 +314,16 @@ public:
+ 
+ 	vstd::RNG & getRandomGenerator() override;
+ 
++#if SCRIPTING_ENABLED
++	void initializeServerScriptsForBattleGym();
++	JsonNode saveServerScriptStateForBattleSnapshot();
++	void restoreServerScriptStateForBattleSnapshot(const JsonNode & state);
++	void restoreServerScriptStateForBattleSnapshot(const JsonNode & state, uint64_t snapshotEpoch);
++	uint64_t serverScriptSnapshotEpoch() const;
++	uint64_t serverScriptSnapshotFingerprint();
++	uint64_t serverScriptSnapshotRuntimeID() const { return battleSnapshotRuntimeID; }
++#endif
++
+ //#if SCRIPTING_ENABLED
+ //	scripting::Pool * getGlobalContextPool() const override;
+ //	scripting::Pool * getContextPool() const override;
+@@ -321,6 +331,7 @@ public:
+ 
+ 	friend class CVCMIServer;
+ private:
++	uint64_t battleSnapshotRuntimeID = 0;
+ 	std::unique_ptr<events::EventBus> serverEventBus;
+ #if SCRIPTING_ENABLED
+ 	std::shared_ptr<scripting::PoolImpl> serverScripts;

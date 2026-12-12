@@ -1,0 +1,243 @@
+diff --git a/scripting/lua/LuaScriptingContext.cpp b/scripting/lua/LuaScriptingContext.cpp
+--- a/scripting/lua/LuaScriptingContext.cpp
++++ b/scripting/lua/LuaScriptingContext.cpp
+@@ -201,7 +201,11 @@
+ 		{
+ 			if(!inspectSnapshotTableGraph(state, -2, visited, identities, globalEnvironment, supportedFunctions))
+ 				supported = false;
+-			supported = false; // Table-valued keys are not represented in the portable graph format.
++		}
++		else if(keyType == LUA_TFUNCTION)
++		{
++			if(!inspectSnapshotTableGraph(state, -2, visited, identities, globalEnvironment, supportedFunctions))
++				supported = false;
+ 		}
+ 		else if(keyType == LUA_TSTRING || keyType == LUA_TBOOLEAN)
+ 		{
+@@ -447,6 +451,8 @@
+ 	bool booleanValue = false;
+ 	double numberValue = 0;
+ 	std::string stringValue;
++	std::string tableSortKey;
++	std::string tableValueSortKey;
+ 	int registryReference = LUA_NOREF;
+ 
+ 	JsonNode encoded() const
+@@ -470,7 +476,11 @@
+ 			return 0;
+ 		if(type == LUA_TNUMBER)
+ 			return 1;
+-		return 2;
++		if(type == LUA_TSTRING)
++			return 2;
++		if(type == LUA_TTABLE)
++			return 3;
++		return 4;
+ 	};
+ 	const int lhsRank = rank(lhs.type);
+ 	const int rhsRank = rank(rhs.type);
+@@ -480,7 +490,121 @@
+ 		return lhs.booleanValue < rhs.booleanValue;
+ 	if(lhs.type == LUA_TNUMBER)
+ 		return lhs.numberValue < rhs.numberValue;
+-	return lhs.stringValue < rhs.stringValue;
++	if(lhs.type == LUA_TSTRING)
++		return lhs.stringValue < rhs.stringValue;
++	if(lhs.tableSortKey != rhs.tableSortKey)
++		return lhs.tableSortKey < rhs.tableSortKey;
++	return lhs.tableValueSortKey < rhs.tableValueSortKey;
++}
++
++static void appendSnapshotSortValue(lua_State * state, int index, std::string & output,
++	std::set<const void *> & activeTables, std::set<const void *> & activeFunctions)
++{
++	index = snapshotAbsoluteIndex(state, index);
++	const int type = lua_type(state, index);
++	output.push_back(static_cast<char>(type));
++	switch(type)
++	{
++	case LUA_TNIL:
++		return;
++	case LUA_TBOOLEAN:
++		output.push_back(lua_toboolean(state, index) ? 1 : 0);
++		return;
++	case LUA_TNUMBER:
++	{
++		const lua_Number number = lua_tonumber(state, index);
++		output.append(reinterpret_cast<const char *>(&number), sizeof(number));
++		return;
++	}
++	case LUA_TSTRING:
++	{
++		size_t length = 0;
++		const char * value = lua_tolstring(state, index, &length);
++		appendSnapshotFingerprintBlob(output, value, length);
++		return;
++	}
++	case LUA_TTABLE:
++	{
++		lua_pushvalue(state, LUA_GLOBALSINDEX);
++		const bool isGlobal = lua_rawequal(state, index, -1) != 0;
++		lua_pop(state, 1);
++		if(isGlobal)
++		{
++			output.push_back('G');
++			return;
++		}
++		const void * identity = lua_topointer(state, index);
++		if(!activeTables.insert(identity).second)
++		{
++			output.push_back('R');
++			return;
++		}
++		std::vector<std::pair<std::string, std::string>> entries;
++		lua_pushnil(state);
++		while(lua_next(state, index) != 0)
++		{
++			std::pair<std::string, std::string> entry;
++			appendSnapshotSortValue(state, -2, entry.first, activeTables, activeFunctions);
++			appendSnapshotSortValue(state, -1, entry.second, activeTables, activeFunctions);
++			entries.emplace_back(std::move(entry));
++			lua_pop(state, 1);
++		}
++		std::sort(entries.begin(), entries.end());
++		for(const auto & entry : entries)
++		{
++			appendSnapshotFingerprintBlob(output, entry.first.data(), entry.first.size());
++			appendSnapshotFingerprintBlob(output, entry.second.data(), entry.second.size());
++		}
++		if(lua_getmetatable(state, index))
++		{
++			appendSnapshotSortValue(state, -1, output, activeTables, activeFunctions);
++			lua_pop(state, 1);
++		}
++		else
++			output.push_back('N');
++		activeTables.erase(identity);
++		return;
++	}
++	case LUA_TFUNCTION:
++	{
++		if(lua_iscfunction(state, index))
++		{
++			output.push_back('C');
++			return;
++		}
++		const void * identity = lua_topointer(state, index);
++		if(!activeFunctions.insert(identity).second)
++		{
++			output.push_back('R');
++			return;
++		}
++		const std::string bytecode = dumpLuaSnapshotFunction(state, index);
++		appendSnapshotFingerprintBlob(output, bytecode.data(), bytecode.size());
++		for(int upvalue = 1;; ++upvalue)
++		{
++			const char * name = lua_getupvalue(state, index, upvalue);
++			if(!name)
++				break;
++			appendSnapshotFingerprintString(output, name);
++			appendSnapshotSortValue(state, -1, output, activeTables, activeFunctions);
++			lua_pop(state, 1);
++		}
++		activeFunctions.erase(identity);
++		return;
++	}
++	default:
++		output.push_back('U');
++		return;
++	}
++}
++
++static std::string snapshotSortValue(lua_State * state, int index)
++{
++	std::string result;
++	std::set<const void *> activeTables;
++	std::set<const void *> activeFunctions;
++	appendSnapshotSortValue(state, index, result, activeTables, activeFunctions);
++	return result;
+ }
+ 
+ template<typename Callback>
+@@ -680,6 +804,20 @@
+ 			const char * keyData = lua_tolstring(state, -2, &length);
+ 			key.stringValue.assign(keyData, length);
+ 		}
++		else if(key.type == LUA_TTABLE)
++			key.tableSortKey = snapshotSortValue(state, -2);
++		else if(key.type == LUA_TFUNCTION)
++		{
++			auto reference = graph.functionReferences.find(lua_topointer(state, -2));
++			if(reference == graph.functionReferences.end())
++			{
++				lua_pop(state, 2);
++				for(const auto & storedKey : keys)
++					luaL_unref(state, LUA_REGISTRYINDEX, storedKey.registryReference);
++				return false;
++			}
++			key.tableSortKey = reference->second.toCompactString();
++		}
+ 		else
+ 		{
+ 			lua_pop(state, 2);
+@@ -687,6 +825,8 @@
+ 				luaL_unref(state, LUA_REGISTRYINDEX, storedKey.registryReference);
+ 			return false;
+ 		}
++		if(key.type == LUA_TTABLE)
++			key.tableValueSortKey = snapshotSortValue(state, -1);
+ 		lua_pushvalue(state, -2);
+ 		key.registryReference = luaL_ref(state, LUA_REGISTRYINDEX);
+ 		keys.emplace_back(std::move(key));
+@@ -699,18 +839,26 @@
+ 	for(const auto & key : keys)
+ 	{
+ 		lua_rawgeti(state, LUA_REGISTRYINDEX, key.registryReference);
+-		lua_rawget(state, tableIndex);
+-		JsonNode encodedValue;
+-		if(!serializeSnapshotGraphValue(state, -1, encodedValue, graph))
++		JsonNode encodedKey;
++		if(!serializeSnapshotGraphValue(state, -1, encodedKey, graph))
+ 		{
+ 			lua_pop(state, 1);
+ 			for(const auto & storedKey : keys)
+ 				luaL_unref(state, LUA_REGISTRYINDEX, storedKey.registryReference);
+ 			return false;
+ 		}
++		lua_rawget(state, tableIndex);
++		JsonNode encodedValue;
++		if(!serializeSnapshotGraphValue(state, -1, encodedValue, graph))
++		{
++			lua_pop(state, 1);
++			for(const auto & storedKey : keys)
++				luaL_unref(state, LUA_REGISTRYINDEX, storedKey.registryReference);
++			return false;
++		}
+ 		lua_pop(state, 1);
+ 		JsonNode entry;
+-		entry.Vector().emplace_back(key.encoded());
++		entry.Vector().emplace_back(std::move(encodedKey));
+ 		entry.Vector().emplace_back(std::move(encodedValue));
+ 		tableRecord["entries"].Vector().emplace_back(std::move(entry));
+ 	}
+@@ -2240,8 +2388,7 @@
+ 			for(const auto & entry : table["entries"].Vector())
+ 			{
+ 				if(!entry.isVector() || entry.Vector().size() != 2
+-					|| (!entry[0].isBool() && !entry[0].isString()
+-						&& !(entry[0].isNumber() && std::isfinite(entry[0].Float())))
++					|| !isSnapshotGraphValue(entry[0], tableRecords.size())
+ 					|| !isSnapshotGraphValue(entry[1], tableRecords.size()))
+ 					throw std::runtime_error("Malformed Lua table graph edge in battle snapshot");
+ 			}
+@@ -2265,7 +2412,10 @@
+ 			if(table.Struct().count("metatable") != 0)
+ 				collectFunctionReference(table["metatable"]);
+ 			for(const auto & entry : table["entries"].Vector())
++			{
++				collectFunctionReference(entry[0]);
+ 				collectFunctionReference(entry[1]);
++			}
+ 		}
+ 		std::map<int64_t, std::pair<int, int>> upvalueCells;
+ 		if(functionUpvalues.isStruct())

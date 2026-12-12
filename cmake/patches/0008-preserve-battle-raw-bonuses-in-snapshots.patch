@@ -1,0 +1,30 @@
+diff --git a/lib/bonuses/CBonusSystemNode.cpp b/lib/bonuses/CBonusSystemNode.cpp
+index 9365daa43..000000000 100644
+--- a/lib/bonuses/CBonusSystemNode.cpp
++++ b/lib/bonuses/CBonusSystemNode.cpp
+@@ -560,7 +560,12 @@ const BonusList & CBonusSystemNode::getRawBonusList() const
+ {
+ 	return bonuses;
+ }
+ 
++void CBonusSystemNode::restoreRawBonusListForSnapshot(const BonusList & snapshotBonuses)
++{
++	bonuses = snapshotBonuses;
++}
++
+ void CBonusSystemNode::limitBonuses(const BonusList &allBonuses, BonusList &out) const
+ {
+ 	assert(&allBonuses != &out); //todo should it work in-place?
+diff --git a/lib/bonuses/CBonusSystemNode.h b/lib/bonuses/CBonusSystemNode.h
+index 424b0a4e5..000000000 100644
+--- a/lib/bonuses/CBonusSystemNode.h
++++ b/lib/bonuses/CBonusSystemNode.h
+@@ -126,5 +126,8 @@ public:
+ 	const BonusList & getRawBonusList() const;
++	/// Restores an exact raw bonus list immediately after snapshot topology rebuild.
++	/// The caller relies on localInit() having already invalidated bonus caches.
++	void restoreRawBonusListForSnapshot(const BonusList & snapshotBonuses);
+ 	BonusNodeType getNodeType() const;
+ 	const TCNodesVector & getParentNodes() const;
+ 	/// Returns nodes attached with propagation semantics, as distinct from source-only inheritance.
+ 	const TNodesVector & getPropagationParentNodes() const { return parentsToPropagate; }

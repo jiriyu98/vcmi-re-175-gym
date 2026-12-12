@@ -1,0 +1,13 @@
+diff --git a/lib/serializer/BinaryDeserializer.h b/lib/serializer/BinaryDeserializer.h
+--- a/lib/serializer/BinaryDeserializer.h
++++ b/lib/serializer/BinaryDeserializer.h
+@@ -65,6 +65,9 @@
+ 		loadedUniquePointerIDsDense.reserve(initialCapacity);
+ 	}
+ 
++	size_t densePointerCountForSnapshot() const noexcept { return loadedPointersDense.size(); }
++	size_t densePointerCapacityForSnapshot() const noexcept { return loadedPointersDense.capacity(); }
++
+ 	bool hasFeature(Version v) const
+ 	{
+ 		return version >= v;

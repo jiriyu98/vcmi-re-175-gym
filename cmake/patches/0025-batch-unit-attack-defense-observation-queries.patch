@@ -1,0 +1,39 @@
+diff --git a/lib/battle/CUnitState.h b/lib/battle/CUnitState.h
+--- a/lib/battle/CUnitState.h
++++ b/lib/battle/CUnitState.h
+@@ -327,6 +327,7 @@
+ 	int getMinDamage(bool ranged) const override;
+ 	int getMaxDamage(bool ranged) const override;
+ 	std::array<int, 4> getDamageValues() const { return bonusCache.getDamageValues(); }
++	std::array<int, 4> getAttackDefenseBonusValues() const { return bonusCache.getAttackDefenseValues(); }
+ 
+ 	int getAttack(bool ranged) const override;
+ 	int getDefense(bool ranged) const override;
+diff --git a/lib/bonuses/BonusCache.cpp b/lib/bonuses/BonusCache.cpp
+--- a/lib/bonuses/BonusCache.cpp
++++ b/lib/bonuses/BonusCache.cpp
+@@ -243,4 +243,13 @@
+ 	return cache.getBonusValues(damageIndices, damageTypeSelector, damageCacheKey);
+ }
+ 
++std::array<int, 4> UnitBonusValuesProxy::getAttackDefenseValues() const
++{
++	static const std::array<size_t, 4> attackDefenseIndices = {
++		ATTACK_MELEE, ATTACK_RANGED, DEFENCE_MELEE, DEFENCE_RANGED};
++	static const CSelector primarySkillSelector = Selector::type()(BonusType::PRIMARY_SKILL);
++	static const std::string attackDefenseCacheKey = "unit_primary_attack_defense_values";
++	return cache.getBonusValues(attackDefenseIndices, primarySkillSelector, attackDefenseCacheKey);
++}
++
+ VCMI_LIB_NAMESPACE_END
+diff --git a/lib/bonuses/BonusCache.h b/lib/bonuses/BonusCache.h
+--- a/lib/bonuses/BonusCache.h
++++ b/lib/bonuses/BonusCache.h
+@@ -155,6 +155,7 @@
+ 	}
+ 
+ 	DLL_LINKAGE std::array<int, 4> getDamageValues() const;
++	DLL_LINKAGE std::array<int, 4> getAttackDefenseValues() const;
+ 
+ private:
+ 	const SelectorsArray * generateSelectors();

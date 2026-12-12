@@ -1,0 +1,42 @@
+diff --git a/lib/serializer/BinaryDeserializer.h b/lib/serializer/BinaryDeserializer.h
+index 1139421a4..084fafeb5 100644
+--- a/lib/serializer/BinaryDeserializer.h
++++ b/lib/serializer/BinaryDeserializer.h
+@@ -15,6 +15,7 @@
+ #include "../bonuses/BonusEnum.h"
+ 
+ #include <algorithm>
++#include <boost/container/small_vector.hpp>
+ 
+ VCMI_LIB_NAMESPACE_BEGIN
+ 
+@@ -59,7 +60,7 @@ public:
+ 	{
+ 		densePointerLookup = true;
+ 		densePointerLimit = maximumPointerCount;
+-		const size_t initialCapacity = std::min<size_t>(maximumPointerCount, 64);
++		const size_t initialCapacity = std::min<size_t>(maximumPointerCount, densePointerInlineCapacity);
+ 		loadedPointersDense.reserve(initialCapacity);
+ 		loadedSharedPointersDense.reserve(initialCapacity);
+ 		loadedUniquePointerIDsDense.reserve(initialCapacity);
+@@ -75,6 +76,7 @@ public:
+ 
+ private:
+ 	static constexpr bool trackSerializedPointers = true;
++	static constexpr size_t densePointerInlineCapacity = 64;
+ 
+ 	std::vector<std::string> loadedStrings;
+ 	std::map<uint32_t, Serializeable *> loadedPointers;
+@@ -82,9 +84,9 @@ private:
+ 	std::map<const Serializeable *, std::shared_ptr<Serializeable>> loadedSharedPointers;
+ 	bool densePointerLookup = false;
+ 	size_t densePointerLimit = 0;
+-	std::vector<Serializeable *> loadedPointersDense;
+-	std::vector<std::shared_ptr<Serializeable>> loadedSharedPointersDense;
+-	std::vector<uint8_t> loadedUniquePointerIDsDense;
++	boost::container::small_vector<Serializeable *, densePointerInlineCapacity> loadedPointersDense;
++	boost::container::small_vector<std::shared_ptr<Serializeable>, densePointerInlineCapacity> loadedSharedPointersDense;
++	boost::container::small_vector<uint8_t, densePointerInlineCapacity> loadedUniquePointerIDsDense;
+ 	IBinaryReader * reader;
+ 
+ 	uint32_t readAndCheckLength()

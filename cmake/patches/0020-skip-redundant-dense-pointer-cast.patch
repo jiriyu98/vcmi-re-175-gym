@@ -1,0 +1,23 @@
+diff --git a/lib/serializer/BinaryDeserializer.h b/lib/serializer/BinaryDeserializer.h
+--- a/lib/serializer/BinaryDeserializer.h
++++ b/lib/serializer/BinaryDeserializer.h
+@@ -274,10 +274,15 @@
+ 				// We already got this pointer
+ 				// Cast it in case we are loading it to a non-first base pointer
+ 				data = dynamic_cast<T>(loadedPointer);
+-				auto * serializableData = const_cast<Serializeable*>(dynamic_cast<const Serializeable*>(data));
+-				if(densePointerLookup
+-					? loadedUniquePointerIDsDense[pid] != 0
+-					: vstd::contains(loadedUniquePointers, serializableData))
++				bool wasLoadedAsUniquePointer = false;
++				if(densePointerLookup)
++					wasLoadedAsUniquePointer = loadedUniquePointerIDsDense[pid] != 0;
++				else
++				{
++					auto * serializableData = const_cast<Serializeable*>(dynamic_cast<const Serializeable*>(data));
++					wasLoadedAsUniquePointer = vstd::contains(loadedUniquePointers, serializableData);
++				}
++				if(wasLoadedAsUniquePointer)
+ 					throw std::runtime_error("Attempt to deserialize duplicated unique_ptr!");
+ 
+ 				return;

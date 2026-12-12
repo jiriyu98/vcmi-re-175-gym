@@ -1,0 +1,305 @@
+diff --git a/scripting/lua/LuaScriptingContext.cpp b/scripting/lua/LuaScriptingContext.cpp
+--- a/scripting/lua/LuaScriptingContext.cpp
++++ b/scripting/lua/LuaScriptingContext.cpp
+@@ -43,6 +43,7 @@
+ #include "../../lib/CStack.h"
+ #include "../../lib/battle/BattleInfo.h"
+ #include "../../lib/battle/IBattleInfoCallback.h"
++#include "../../lib/mapObjects/CGHeroInstance.h"
+ #include "../../lib/modding/ModScope.h"
+ 
+ VCMI_LIB_NAMESPACE_BEGIN
+@@ -161,6 +162,24 @@
+ 	return battleID >= 0;
+ }
+ 
++static bool snapshotBattleHeroReference(lua_State * state, int index, int32_t & heroID)
++{
++	index = snapshotAbsoluteIndex(state, index);
++	if(lua_type(state, index) != LUA_TUSERDATA || !lua_getmetatable(state, index))
++		return false;
++	const char * key = api::TypeRegistry::get()->getKey<const CGHeroInstance *>();
++	luaL_getmetatable(state, key);
++	const bool matches = lua_istable(state, -1) && lua_rawequal(state, -1, -2);
++	lua_pop(state, 2);
++	if(!matches)
++		return false;
++	const auto * hero = *static_cast<const CGHeroInstance **>(lua_touserdata(state, index));
++	if(!hero || hero->id.getNum() < 0)
++		return false;
++	heroID = hero->id.getNum();
++	return true;
++}
++
+ static JsonNode snapshotOpaqueNodeReference(size_t nodeID)
+ {
+ 	JsonNode value;
+@@ -269,7 +288,10 @@
+ 			return true;
+ 		int32_t battleID = -1;
+ 		uint32_t unitID = 0;
+-		return snapshotBattleUnitReference(state, index, battleID, unitID);
++		if(snapshotBattleUnitReference(state, index, battleID, unitID))
++			return true;
++		int32_t heroID = -1;
++		return snapshotBattleHeroReference(state, index, heroID);
+ 	}
+ 	default:
+ 		return false;
+@@ -402,6 +424,14 @@
+ 				appendSnapshotFingerprintString(output, "battleUnit");
+ 				appendSnapshotFingerprintBlob(output, &battleID, sizeof(battleID));
+ 				appendSnapshotFingerprintBlob(output, &unitID, sizeof(unitID));
++				appendSnapshotFingerprintPointer(output, lua_topointer(state, index));
++				return;
++			}
++			int32_t heroID = -1;
++			if(snapshotBattleHeroReference(state, index, heroID))
++			{
++				appendSnapshotFingerprintString(output, "battleHero");
++				appendSnapshotFingerprintBlob(output, &heroID, sizeof(heroID));
+ 				appendSnapshotFingerprintPointer(output, lua_topointer(state, index));
+ 				return;
+ 			}
+@@ -736,7 +766,17 @@
+ 				appendSnapshotFingerprintBlob(output, &unitID, sizeof(unitID));
+ 			}
+ 			else
+-				output.push_back('U');
++			{
++				int32_t heroID = -1;
++				if(snapshotBattleHeroReference(state, index, heroID))
++				{
++					appendSnapshotFingerprintString(output, "battleHero");
++					appendSnapshotFingerprintBlob(output, &heroID, sizeof(heroID));
++					appendSnapshotFingerprintPointer(output, lua_topointer(state, index));
++				}
++				else
++					output.push_back('U');
++			}
+ 		}
+ 		return;
+ 	}
+@@ -921,8 +961,12 @@
+ 		}
+ 		int32_t battleID = -1;
+ 		uint32_t unitID = 0;
+-		if(lua_type(state, index) != LUA_TUSERDATA
+-			|| !snapshotBattleUnitReference(state, index, battleID, unitID))
++		int32_t heroID = -1;
++		if(lua_type(state, index) != LUA_TUSERDATA)
++			return false;
++		const bool battleUnit = snapshotBattleUnitReference(state, index, battleID, unitID);
++		const bool battleHero = !battleUnit && snapshotBattleHeroReference(state, index, heroID);
++		if(!battleUnit && !battleHero)
+ 			return false;
+ 		const void * identity = lua_topointer(state, index);
+ 		auto existing = graph.opaqueNodeIDs.find(identity);
+@@ -934,9 +978,17 @@
+ 		const size_t nodeID = graph.opaqueNodes.size() + 1;
+ 		graph.opaqueNodeIDs.emplace(identity, nodeID);
+ 		JsonNode node;
+-		node["kind"].String() = "battleUnit";
+-		node["battleID"].Integer() = battleID;
+-		node["unitID"].Integer() = unitID;
++		if(battleUnit)
++		{
++			node["kind"].String() = "battleUnit";
++			node["battleID"].Integer() = battleID;
++			node["unitID"].Integer() = unitID;
++		}
++		else
++		{
++			node["kind"].String() = "battleHero";
++			node["heroID"].Integer() = heroID;
++		}
+ 		graph.opaqueNodes.emplace_back(std::move(node));
+ 		serialized = snapshotOpaqueNodeReference(nodeID);
+ 		return true;
+@@ -1004,7 +1056,10 @@
+ 			uint32_t unitID = 0;
+ 			const bool battleUnit = key.type == LUA_TUSERDATA
+ 				&& snapshotBattleUnitReference(state, -2, battleID, unitID);
+-			if(!namedOpaque && !battleUnit)
++			int32_t heroID = -1;
++			const bool battleHero = key.type == LUA_TUSERDATA
++				&& snapshotBattleHeroReference(state, -2, heroID);
++			if(!namedOpaque && !battleUnit && !battleHero)
+ 			{
+ 				lua_pop(state, 2);
+ 				for(const auto & storedKey : keys)
+@@ -1014,6 +1069,11 @@
+ 			if(battleUnit)
+ 			{
+ 				key.tableSortKey = "battleUnit:" + std::to_string(battleID) + ":" + std::to_string(unitID);
++				key.tableValueSortKey = snapshotSortValue(state, -1);
++			}
++			else if(battleHero)
++			{
++				key.tableSortKey = "battleHero:" + std::to_string(heroID);
+ 				key.tableValueSortKey = snapshotSortValue(state, -1);
+ 			}
+ 		}
+@@ -1776,10 +1836,10 @@
+ 	std::map<std::string, TableRoot> tableRoots;
+ 	std::map<std::string, TableRoot> moduleRoots;
+ 	std::map<std::string, FunctionRoot> functionRoots;
+-	std::map<std::string, int> battleUnitGlobalRoots;
++	std::map<std::string, int> battleReferenceGlobalRoots;
+ 	std::map<const void *, JsonNode> functionAnchors;
+ 	std::set<const void *> supportedFunctions;
+-	const auto releaseRoots = [this, &tableRoots, &moduleRoots, &functionRoots, &battleUnitGlobalRoots]()
++	const auto releaseRoots = [this, &tableRoots, &moduleRoots, &functionRoots, &battleReferenceGlobalRoots]()
+ 	{
+ 		for(const auto & root : tableRoots)
+ 			luaL_unref(L, LUA_REGISTRYINDEX, root.second.registryReference);
+@@ -1788,12 +1848,12 @@
+ 		for(const auto & root : functionRoots)
+ 			if(root.second.registryReference != LUA_NOREF)
+ 				luaL_unref(L, LUA_REGISTRYINDEX, root.second.registryReference);
+-		for(const auto & root : battleUnitGlobalRoots)
++		for(const auto & root : battleReferenceGlobalRoots)
+ 			luaL_unref(L, LUA_REGISTRYINDEX, root.second);
+ 		tableRoots.clear();
+ 		moduleRoots.clear();
+ 		functionRoots.clear();
+-		battleUnitGlobalRoots.clear();
++		battleReferenceGlobalRoots.clear();
+ 	};
+ 	lua_pushvalue(L, LUA_GLOBALSINDEX);
+ 	const void * globalEnvironment = lua_topointer(L, -1);
+@@ -2072,10 +2132,13 @@
+ 				uint32_t battleUnitID = 0;
+ 				const bool battleUnit = lua_type(L, -1) == LUA_TUSERDATA
+ 					&& snapshotBattleUnitReference(L, -1, battleUnitBattleID, battleUnitID);
+-				if(battleUnit)
++				int32_t battleHeroID = -1;
++				const bool battleHero = lua_type(L, -1) == LUA_TUSERDATA
++					&& snapshotBattleHeroReference(L, -1, battleHeroID);
++				if(battleUnit || battleHero)
+ 				{
+ 					lua_pushvalue(L, -1);
+-					battleUnitGlobalRoots[name] = luaL_ref(L, LUA_REGISTRYINDEX);
++					battleReferenceGlobalRoots[name] = luaL_ref(L, LUA_REGISTRYINDEX);
+ 					break;
+ 				}
+ 				auto initialOpaque = initialGlobalOpaqueIDs.find(name);
+@@ -2352,7 +2415,7 @@
+ 	LuaSnapshotGraphBuilder graph;
+ 	graph.functionReferences = functionAnchors;
+ 	tableGraph["tables"].Vector();
+-	for(const auto & root : battleUnitGlobalRoots)
++	for(const auto & root : battleReferenceGlobalRoots)
+ 	{
+ 		lua_rawgeti(L, LUA_REGISTRYINDEX, root.second);
+ 		JsonNode encodedRoot;
+@@ -2562,14 +2625,31 @@
+ 			throw std::runtime_error("Malformed Lua opaque node list in battle snapshot");
+ 		const size_t opaqueNodeCount = opaqueNodeRecords.isVector() ? opaqueNodeRecords.Vector().size() : 0;
+ 		if(opaqueNodeRecords.isVector())
++		{
+ 			for(const auto & node : opaqueNodeRecords.Vector())
+-				if(!node.isStruct() || !node["kind"].isString() || node["kind"].String() != "battleUnit"
+-					|| !node["battleID"].isNumber() || node["battleID"].getType() != JsonNode::JsonType::DATA_INTEGER
+-					|| node["battleID"].Integer() < 0 || !node["unitID"].isNumber()
+-					|| node["unitID"].getType() != JsonNode::JsonType::DATA_INTEGER
+-					|| node["unitID"].Integer() < 0
+-					|| node["unitID"].Integer() > std::numeric_limits<uint32_t>::max())
+-					throw std::runtime_error("Malformed Lua battle-unit reference in battle snapshot");
++			{
++				if(!node.isStruct() || !node["kind"].isString())
++					throw std::runtime_error("Malformed Lua opaque node in battle snapshot");
++				else if(node["kind"].String() == "battleUnit")
++				{
++					if(!node["battleID"].isNumber() || node["battleID"].getType() != JsonNode::JsonType::DATA_INTEGER
++						|| node["battleID"].Integer() < 0 || !node["unitID"].isNumber()
++						|| node["unitID"].getType() != JsonNode::JsonType::DATA_INTEGER
++						|| node["unitID"].Integer() < 0
++						|| node["unitID"].Integer() > std::numeric_limits<uint32_t>::max())
++						throw std::runtime_error("Malformed Lua battle-unit reference in battle snapshot");
++				}
++				else if(node["kind"].String() == "battleHero")
++				{
++					if(!node["heroID"].isNumber() || node["heroID"].getType() != JsonNode::JsonType::DATA_INTEGER
++						|| node["heroID"].Integer() < 0
++						|| node["heroID"].Integer() > std::numeric_limits<int32_t>::max())
++						throw std::runtime_error("Malformed Lua battle-hero reference in battle snapshot");
++				}
++				else
++					throw std::runtime_error("Unknown Lua opaque node in battle snapshot");
++			}
++		}
+ 		for(const auto & entry : globals.Struct())
+ 			if(!isSnapshotGraphValue(entry.second, tableRecords.size(), opaqueNodeCount))
+ 				throw std::runtime_error("Malformed Lua global value in battle snapshot");
+@@ -2692,29 +2772,53 @@
+ 		if(opaqueNodeRecords.isVector())
+ 		for(const auto & node : opaqueNodeRecords.Vector())
+ 		{
+-			const BattleID battleID(static_cast<int32_t>(node["battleID"].Integer()));
+-			const uint32_t unitID = static_cast<uint32_t>(node["unitID"].Integer());
+-			const auto * callback = env->battle(battleID);
+-			const battle::Unit * unit = callback ? callback->battleGetUnitByID(unitID) : nullptr;
+ 			int reference = LUA_NOREF;
+-			bool valid = unit != nullptr;
+-			if(valid)
+-			{
+-				LuaStack stack(L);
+-				stack.push(unit);
+-				int32_t actualBattleID = -1;
+-				uint32_t actualUnitID = 0;
+-				valid = snapshotBattleUnitReference(L, -1, actualBattleID, actualUnitID)
+-					&& actualBattleID == battleID.getNum() && actualUnitID == unitID;
++			bool valid = false;
++			if(node["kind"].String() == "battleUnit")
++			{
++				const BattleID battleID(static_cast<int32_t>(node["battleID"].Integer()));
++				const uint32_t unitID = static_cast<uint32_t>(node["unitID"].Integer());
++				const auto * callback = env->battle(battleID);
++				const battle::Unit * unit = callback ? callback->battleGetUnitByID(unitID) : nullptr;
++				valid = unit != nullptr;
+ 				if(valid)
+ 				{
+-					lua_pushvalue(L, -1);
+-					reference = luaL_ref(L, LUA_REGISTRYINDEX);
++					LuaStack stack(L);
++					stack.push(unit);
++					int32_t actualBattleID = -1;
++					uint32_t actualUnitID = 0;
++					valid = snapshotBattleUnitReference(L, -1, actualBattleID, actualUnitID)
++						&& actualBattleID == battleID.getNum() && actualUnitID == unitID;
++					if(valid)
++					{
++						lua_pushvalue(L, -1);
++						reference = luaL_ref(L, LUA_REGISTRYINDEX);
++					}
++					stack.balance();
+ 				}
+-				stack.balance();
++			}
++			else
++			{
++				const int32_t heroID = static_cast<int32_t>(node["heroID"].Integer());
++				const auto * game = env->game();
++				const auto * hero = game ? game->getHero(ObjectInstanceID(heroID)) : nullptr;
++				valid = hero != nullptr;
++				if(valid)
++				{
++					LuaStack stack(L);
++					stack.push(hero);
++					int32_t actualHeroID = -1;
++					valid = snapshotBattleHeroReference(L, -1, actualHeroID) && actualHeroID == heroID;
++					if(valid)
++					{
++						lua_pushvalue(L, -1);
++						reference = luaL_ref(L, LUA_REGISTRYINDEX);
++					}
++					stack.balance();
++				}
+ 			}
+ 			if(!valid)
+-				throw std::runtime_error("Lua battle-unit reference is missing while restoring a battle snapshot");
++				throw std::runtime_error("Lua battle object reference is missing while restoring a battle snapshot");
+ 			opaqueNodeReferences.push_back(reference);
+ 			opaqueNodeReferenceGuard.references.push_back(reference);
+ 		}
